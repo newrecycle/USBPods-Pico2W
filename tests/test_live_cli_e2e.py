@@ -75,6 +75,7 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
             self.settings=dict(usbset=33,slot=1,connmode=1,usbvol=100,phvol=100,
                 gamelevel=1,eldrate=2,earpause=0,stem=0,debug=0,btnmode=1,ldacq=2,lhdcrate=2)
             if case=='automatic-mode':self.settings['connmode']=3
+            if case in ('hidden-audio','hidden-pair'):self.settings['connmode']=2
             self.original=dict(self.settings);self.controls=dict(noise=2,pvol=1,ca=1,aa=50)
             self.sequences=[0]*5;self.opened_at=None
         def capture(self):
@@ -162,8 +163,10 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
             return [ack]+data if len(commands)%2 else data+[ack]
     device=Device()
     class Port:
-        def __init__(self,*args,**kwargs):self.rx=queue.Queue();self.closed=False;ports.append(self)
+        def __init__(self,*args,**kwargs):self.rx=queue.Queue();self.closed=False;self.device=args[0];ports.append(self)
         def write(self,raw):
+            if case in ('hidden-audio','hidden-pair') and len(ports)==1 and device.settings['connmode']==1:
+                raise OSError('initial CDC handle lost due to descriptor replug')
             if case=='usb-lost' and device.opened_at is not None and clock.now-device.opened_at>=5:
                 raise OSError('simulated USB device removed')
             objects=device.reply(raw)
@@ -196,17 +199,23 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
         check_input_settings=lambda **kw:None,check_output_settings=lambda **kw:None,
         RawInputStream=Stream,RawOutputStream=Stream)
     cdc=types.SimpleNamespace(device='COM_SIM',vid=0xcafe,pid=1,serial_number='correct',description='simulation')
-    list_ports=types.ModuleType('serial.tools.list_ports');list_ports.comports=lambda:[cdc]
+    def comports():
+        if case in ('hidden-audio','hidden-pair') and device.settings['connmode']==1:
+            assert ports[0].closed
+            return [types.SimpleNamespace(**{**vars(cdc),'serial_number':'different'}),
+                    types.SimpleNamespace(**{**vars(cdc),'device':'COM_NEW'})]
+        return [cdc]
+    list_ports=types.ModuleType('serial.tools.list_ports');list_ports.comports=comports
     serial=types.ModuleType('serial');serial.Serial=Port
     serial_tools=types.ModuleType('serial.tools');serial_tools.list_ports=list_ports
     hid=types.SimpleNamespace(device=Hid,enumerate=lambda *args:[dict(path=b'wrong-hid',serial_number='other'),dict(path=b'correct-hid',serial_number='correct')])
     modules={'serial':serial,'serial.tools':serial_tools,'serial.tools.list_ports':list_ports,'hid':hid,'sounddevice':sd,'live_audio':audio}
     args=['live_test.py','--manifest',str(manifest_path),'--cdc','COM_SIM','--duration','5','--soak-seconds','10','--output',str(output)]
     session_case=case in ('session-only','session-peer-timeout','session-no-ack')
-    if case in ('pair-only','pair-recovery','wrong-variant','wrong-target'):args+=['--pair-only']
+    if case in ('pair-only','pair-recovery','hidden-pair','wrong-variant','wrong-target'):args+=['--pair-only']
     if case=='wrong-target':args+=['--target-name','Absent earphones']
     if session_case:args+=['--session-only']
-    focused=case in ('mic-close-only','stereo-recovery','missing-refresh','automatic-mode')
+    focused=case in ('mic-close-only','stereo-recovery','missing-refresh','automatic-mode','hidden-audio')
     if focused:args+=['--mic-close-only']
     if case in ('stereo-recovery','missing-refresh','pair-recovery'):args+=['--stereo-recovery']
     def answer(message):
@@ -228,7 +237,11 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
         assert all('simulated USB device removed' in e for e in summary['collector_errors'])
     else:assert not summary['collector_errors'] and not summary.get('restore_errors')
     assert all(p.closed for p in ports) and all(h.closed for h in handles) and not streams
-    if not failed and not session_case and not focused and case not in ('pair-only','pair-recovery'):
+    if case in ('hidden-pair','hidden-audio'):
+        assert tests['cdc_replug']['status']=='PASS'
+        assert [port.device for port in ports]==['COM_SIM','COM_NEW']
+        assert commands.count('info')==2 and device.settings==device.original
+    if not failed and not session_case and not focused and case not in ('pair-only','pair-recovery','hidden-pair'):
         for key in ('eld256','eld192','game_stable','game_latency','restore256','duplex_soak','capture_reconnect_1','capture_reconnect_2','capture_reconnect_3'):
             assert tests[key]['status']=='PASS',(case,key,tests[key])
         assert tests['eld320']['status']==('PASS' if ceiling>=320000 else 'SKIP')
@@ -245,7 +258,7 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
         assert tests['run']['status']=='FAIL' and not any(c.startswith('pair ') for c in commands)
         assert not list(root.glob('*.wav'))
         if case=='wrong-variant':assert commands==['info','status','eldstatus','telemetry','savedlist']
-    if case in ('pair-only','pair-recovery'):
+    if case in ('pair-only','pair-recovery','hidden-pair'):
         assert device.stereo==int(case=='pair-recovery')
         assert summary['hardware_phase']=='paired_for_use' and device.connected
         assert tests['targeted_connection']['status']=='PASS' and tests['audio_matrix']['status']=='SKIP'
@@ -331,7 +344,7 @@ if __name__=='__main__':
         lib=ctypes.CDLL(str(base/'parser.so'));lib.parse_wire.argtypes=[ctypes.c_char_p,ctypes.c_uint,ctypes.POINTER(ctypes.c_uint8)]
         lib.profile_wire.argtypes=[ctypes.c_uint]*4+[ctypes.POINTER(ctypes.c_uint32)]
         results=[]
-        for case,ceiling in [('pair-recovery',256000),('stereo-recovery',256000),('missing-refresh',256000),('automatic-mode',256000),
+        for case,ceiling in [('hidden-pair',256000),('hidden-audio',256000),('pair-recovery',256000),('stereo-recovery',256000),('missing-refresh',256000),('automatic-mode',256000),
                              ('pair-only',256000),('wrong-variant',256000),('wrong-target',256000),('missing-counter',256000),('complete',256000),('complete-320',320000),('external-capture',256000),('no-control-echo',256000),('off-unavailable',256000),('session-only',256000),('mic-close-only',256000),('session-peer-timeout',256000),('session-no-ack',256000),
                              ('identity-mismatch',256000),('pair-rejected',256000),('start-rejected',256000),('mic-watchdog',256000),('normalize',256000),('usb-lost',256000),('reconnect-fault',256000)]:
             d=out/case;d.mkdir(exist_ok=False)

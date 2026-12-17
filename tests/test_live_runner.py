@@ -31,6 +31,24 @@ class FakePort:
     def flush(self):pass
 
 class Contracts(unittest.TestCase):
+    def test_descriptor_replug_cannot_switch_to_another_board(self):
+        target=mock.Mock(vid=0xcafe,pid=0x7215,serial_number='target',device='COM3')
+        other=mock.Mock(vid=0xcafe,pid=0x7215,serial_number='other',device='COM3')
+        serial=mock.Mock()
+        with tempfile.TemporaryDirectory() as tmp,mock.patch.object(live,'time') as clock:
+            recorder=live.Recorder(Path(tmp))
+            recorder.latest['status']={'connected':1}
+            recorder.events.put({'kind':'ack'})
+            clock.monotonic.side_effect=[0,1,22]
+            with self.assertRaises(TimeoutError):
+                live.reopen_after_mode_change(target,serial,lambda:[other],recorder,{})
+            self.assertFalse(recorder.latest)
+            self.assertTrue(recorder.events.empty())
+            clock.monotonic.side_effect=[0,1]
+            with self.assertRaisesRegex(RuntimeError,'Ambiguous'):
+                live.reopen_after_mode_change(target,serial,lambda:[target,target],recorder,{})
+            serial.Serial.assert_not_called()
+
     def test_saved_pairing_reuse_keeps_current_session_and_reconnects_only_selected_bond(self):
         saved=[dict(index=0,mac='00:00:00:00:00:00',name=''),
                dict(index=3,mac='AA:BB:CC:DD:EE:FF',name='fixture')]

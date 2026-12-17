@@ -10,6 +10,8 @@ At the pairing prompt, put both AirPods in the open case, enable pairing until t
 
 ## Focused stereo check
 
+If your saved USB mode hides audio until a headset connects, the launcher temporarily selects manual mode before pairing. During the USB replug it releases the old COM handle, follows the same board by serial number, and verifies its firmware again. Leave the Pico plugged in. The runner restores the original mode during cleanup.
+
 Close Windows Sound, dictation, and other mic clients so the runner can actually close capture. For a saved bond run
 
 ```powershell

@@ -178,6 +178,16 @@ class Recorder:
         for h in self.handles:
             try:h.close()
             except Exception:pass
+    def prepare_replug(self):
+        """Retire the sole setup reader before Windows re-enumerates the device."""
+        self.close()
+        if any(t.is_alive() for t in self.threads):
+            raise RuntimeError('Previous USB reader did not stop before replug')
+        self.handles.clear()
+        self.threads.clear()
+        self.latest.clear()
+        self.events=queue.Queue(maxsize=8192)
+        self.stop.clear()
 
 class Link:
     def __init__(self, port, recorder):
@@ -251,6 +261,42 @@ def observe_peer_control(link, command, value, before, seconds=3):
     if last.get('control_rx_seq',[0]*5)[index]!=previous:
         raise RuntimeError('Fresh peer notification differs from requested '+command+': '+str(last.get(command)))
     return False # Several AirPods control writes do not produce an echo.
+
+def identify_cdc(link,manifest):
+    link.recorder.handles.append(link.port)
+    link.recorder.serial_reader(link.port,'cdc.jsonl',True)
+    time.sleep(.5)
+    info=link.request('info')
+    if info.get('sha')!=manifest['sha'] or info.get('protocol')!=2:
+        raise RuntimeError('Running firmware does not match this verified bundle')
+    if 'variant' in manifest and info.get('variant')!=manifest['variant']:
+        raise RuntimeError('Running firmware build variant differs from this candidate')
+    if info.get('mic_decode')!=manifest['mic_decode']:raise RuntimeError('Wrong firmware variant')
+    return info
+
+def reopen_after_mode_change(previous,serial,ports,recorder,manifest):
+    # USB mode 2 hides audio until a headset connects. Switching to manual can
+    # change the descriptor after a 500 ms hold and a 150 ms soft disconnect.
+    # Release Windows' old handle even if the COM number stays the same.
+    recorder.prepare_replug()
+    time.sleep(1.5)
+    deadline=time.monotonic()+20
+    while time.monotonic()<deadline:
+        matches=[p for p in ports() if previous.serial_number and
+                 (p.vid,p.pid,p.serial_number)==(previous.vid,previous.pid,previous.serial_number)]
+        if len(matches)>1:raise RuntimeError('Ambiguous USBPods identity after replug')
+        if matches:
+            cdc=matches[0]
+            try:port=serial.Serial(cdc.device,115200,timeout=.1,write_timeout=3)
+            except (OSError,serial.SerialException):pass
+            else:
+                link=Link(port,recorder)
+                identify_cdc(link,manifest)
+                if link.request('settings').get('connmode')!=1:
+                    raise RuntimeError('Manual connection mode did not survive the USB replug')
+                return cdc,link
+        time.sleep(.25)
+    raise TimeoutError('Same USBPods did not return after switching to manual mode')
 
 def select_audio(sd, kind, explicit):
     devices=sd.query_devices()
@@ -337,25 +383,32 @@ def main():
         candidates=[p for p in ports if p.device==args.cdc] if args.cdc else [p for p in ports if p.vid==0xcafe]
         if len(candidates)!=1:raise RuntimeError('Select one Pico CDC port with --cdc COMx; inventory is in ports.json')
         cdc=candidates[0];port=serial.Serial(cdc.device,115200,timeout=.1,write_timeout=3)
-        recorder.handles.append(port);recorder.serial_reader(port,'cdc.jsonl',True);link=Link(port,recorder)
-        time.sleep(.5);info=link.request('info')
-        if info.get('sha')!=manifest['sha'] or info.get('protocol')!=2:raise RuntimeError('Running firmware does not match this verified bundle')
-        if 'variant' in manifest and info.get('variant')!=manifest['variant']:
-            raise RuntimeError('Running firmware build variant differs from this candidate')
-        if info.get('mic_decode')!=manifest['mic_decode']:raise RuntimeError('Wrong firmware variant')
+        link=Link(port,recorder)
+        info=identify_cdc(link,manifest)
         summary['hardware_run']=True;summary['hardware_phase']='firmware_identity_verified'
         summary['firmware']=info;result('firmware_identity','PASS',info)
         original=link.request('settings');summary['original_settings']=original
         summary['original_saved']=link.request('savedlist')
         # Descriptor mode changes require one explicit replug, before any pairing.
-        if not args.pair_only and original['connmode'] in (2,3):
-            link.request('connmode 1')
         if info.get('uac1') or original['usbset']&8:
             if info.get('uac1'):link.request('uac1 0')
             if original['usbset']&8:link.request('rate44 0')
-            original=None # Keep intentional UAC2/manual/48k normalization for the rerun.
+            original=None # Keep intentional UAC2/48k normalization for the rerun.
             link.request('reboot')
             raise RuntimeError('Saved UAC2/48k mode. Replug the Pico and rerun; no AirPods pairing was attempted.')
+        if original['connmode']==2:
+            if not cdc.serial_number:
+                raise RuntimeError('Mode 2 requires a unique USB serial number before changing descriptors')
+            print('Waiting for the same Pico to expose its audio endpoints...',flush=True)
+            link.request('connmode 1')
+            link=None  # Never restore settings through an unverified replacement port.
+            try:cdc,link=reopen_after_mode_change(cdc,serial,list_ports.comports,recorder,manifest)
+            except Exception:
+                summary['restore_errors']=[{'command':'connmode 2','error':'Could not re-identify the board. Manual mode may remain active.'}]
+                raise
+            result('cdc_replug','PASS',{'port':cdc.device})
+        elif not args.pair_only and original['connmode']==3:
+            link.request('connmode 1')
         if info['mic_decode'] and not link.request('status').get('decoder_ready'):raise RuntimeError('Microphone decoder allocation failed; do not proceed with pairing')
         result('diagnostic_transport','PASS',{'transport':'usb-cdc','port':cdc.device,'log':'cdc.jsonl','includes':'application, AACP, codec, USB and firmware HID submission logs'})
         try:result('hid_connection','PASS',collect_hid(recorder,cdc))
