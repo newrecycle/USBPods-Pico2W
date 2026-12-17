@@ -3,13 +3,16 @@
 // This module owns ONE PSM 0x1001 channel in the public Lite build.
 #include "btstack.h"
 #include "aacp_control.h"
+#include "eld_profile.h"
 #include "media_input.h"
 #include "../settings.h"
 extern bool a2dp_source_is_playing(void);
 extern void a2dp_source_on_aap_wake(void);
 extern void a2dp_source_apply_eld_rate(void);
+extern void a2dp_source_recover_eld_stream(void);
 extern void a2dp_source_queue_jitter(uint8_t);
 #include "../tinyusb/uac.h"
+#include "../tinyusb/usb_capture_lifecycle.h"
 #include "pico/cyw43_arch.h"
 #include "pico/async_context.h"
 #include "btstack_aap.h"
@@ -33,6 +36,53 @@ static media_input host_media;
 /* The Pico reference keeps A2DP running during capture. Recover microphone
  * silence on AACP only; do not import the Linux card-profile reset policy. */
 static aacp_mic_watch mic_watch;
+/* Opt-in for the one-ear symptom reported after a final 0x58 STOP. No
+ * capture linger. BT callbacks only record intent. The locked foreground
+ * poll can request one existing K transaction, never an independent START. */
+static struct {
+    bool enabled, pending, had_audio;
+    uint32_t generation, due, rebuilds, stops, requests;
+} stereo;
+
+bool aacp_mic_set_stereo_recovery(bool enabled) {
+    if (enabled && (!opened || !session.confirmed)) return false;
+    stereo.enabled = enabled;
+    if (!enabled) stereo.pending = false;
+    return true;
+}
+
+static void stereo_note_command(int command, uint32_t now) {
+    stereo.pending = false;
+    if (command == 4) {
+        stereo.stops++;
+        /* A watchdog STOP while the host still wants the mic is followed
+           by START or a held fault. Neither is a host capture close. */
+        if (stereo.enabled && stereo.had_audio && !mic_watch.enabled &&
+            usb_capture_closed() && !aacp_mic_capture() &&
+            a2dp_source_stable_eld(&stereo.rebuilds)) {
+            stereo.generation = mic_watch.generation;
+            stereo.due = now + 800u;
+            stereo.pending = true;
+        }
+    }
+    stereo.had_audio = false;
+}
+
+static void stereo_poll(uint32_t now) {
+    if (!stereo.pending) return;
+    if (!usb_capture_closed() || aacp_mic_capture() ||
+        aacp_mic_generation() != stereo.generation) {
+        stereo.pending = false;
+        return;
+    }
+    if ((int32_t)(now - stereo.due) < 0) return;
+    stereo.pending = false;
+    uint32_t rebuilds;
+    if (!a2dp_source_stable_eld(&rebuilds) || rebuilds != stereo.rebuilds) return;
+    stereo.requests++;
+    printf("[eld] post-STOP stereo refresh request=%lu\n", (unsigned long)stereo.requests);
+    a2dp_source_recover_eld_stream();
+}
 static bool refresh_pending;
 static uint32_t refresh_due;
 static aacp_control_diagnostics wire_controls;
@@ -75,6 +125,7 @@ static void release_channel(const char *reason) {
    session_diag.init_sent=session.init_sent;session_diag.peer_seen=session.confirmed;
  }
  aacp_mic_watch_reset(&mic_watch);refresh_pending=false;media_input_reset(&host_media);
+ memset(&stereo,0,sizeof stereo);
  aacp_mic_discontinuity();
  uint16_t old=cid; cid=0; opened=requested=false;
  memset(&session,0,sizeof(session));
@@ -115,6 +166,7 @@ static void au(const uint8_t *data,uint8_t len,uint32_t timestamp,void *ctx) {
    if(!mic_watch.enabled || mic_watch.generation!=aacp_mic_generation())
      (void)aacp_mic_watch_target(&mic_watch,wanted(),session.started,aacp_mic_generation(),btstack_run_loop_get_time_ms());
    aacp_mic_watch_audio(&mic_watch,btstack_run_loop_get_time_ms());
+   stereo.had_audio=true;
    if(!mic_watch.failed)aacp_mic_audio_enqueue(data,len);
  }
 }
@@ -231,6 +283,7 @@ static void handler(uint8_t type,uint16_t channel,uint8_t *p,uint16_t n) {
        /* Flush stale AU/PCM history after each successful wire transition.
           Adopt only our own increment: concurrent USB changes stay visible. */
        aacp_mic_discontinuity();mic_watch.generation++;
+       stereo_note_command(command,session_tx_ms);
        /* Capture lifecycle owns START/STOP only. Re-sending playback jitter
           here was an extra control absent from the working mic reference;
           the 042523 capture shows it immediately after STOP when a playback
@@ -261,6 +314,7 @@ void aacp_mic_poll(void) {
  if (cid && (!opened || !session.confirmed || requested) && expired(now,deadline))
    release_channel(!opened?"open-timeout":!session.confirmed?"setup-timeout":"send-grant-timeout");
  int command=opened?next_command(now):-1;
+ stereo_poll(now);
  if (opened && !requested && (command>=0 || (session.confirmed && (controls.pending || (refresh_pending && expired(now,refresh_due)))))) {
    requested=true;
    if (session.confirmed) deadline=now+3000;
@@ -307,6 +361,8 @@ aacp_control_diagnostics aap_control_diagnostics(void) {
  if(!control_lock())return out;
  out=wire_controls;memcpy(out.observed,controls.observed,sizeof out.observed);out.allow_off=controls.allow_off;
  out.mic_started=session.started;out.mic_audio_seen=mic_watch.seen;out.mic_watchdog_failed=mic_watch.failed;
+ out.stereo_recovery=stereo.enabled;out.stereo_pending=stereo.pending;
+ out.mic_stops=stereo.stops;out.stereo_requests=stereo.requests;
  out.mic_retry_count=mic_watch.retries;out.mic_restarts=mic_watch.restarts;out.mic_watchdog_failures=mic_watch.failures;
  out.mic_audio_age_ms=mic_watch.seen?btstack_run_loop_get_time_ms()-mic_watch.last_audio:UINT32_MAX;
  out.mic_recovery_pending=opened && session.confirmed &&

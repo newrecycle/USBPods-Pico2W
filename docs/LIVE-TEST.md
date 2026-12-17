@@ -8,7 +8,25 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-Test.ps1 -PairOnly
 
 At the pairing prompt, put both AirPods in the open case, enable pairing until the light flashes white, press Enter and choose the exact scan index. For a saved bond, add `-ReusePairing`. Select the USBPods input and output in Windows Sound after setup. For a short channel check, replace `-PairOnly` with `-ReusePairing -MicCloseOnly`. Use a phone speaker near the AirPods as the microphone stimulus. A single USB CDC connection carries the firmware diagnostics. To recover the observed left-channel mute after closing capture, open that port at 115200 after the runner exits and press uppercase `K` once.
 
-Current follow-up: [2026-11-07 task order](LOCAL-AGENT-TASKS-20261107.md).
+## Focused stereo check
+
+If your saved USB mode hides audio until a headset connects, the launcher temporarily selects manual mode before pairing. During the USB replug it releases the old COM handle, follows the same board by serial number, and verifies its firmware again. Leave the Pico plugged in. The runner restores the original mode during cleanup.
+
+Close Windows Sound, dictation, and other mic clients so the runner can actually close capture. For a saved bond run
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-Test.ps1 -ReusePairing -MicCloseOnly -StereoRecovery
+```
+
+Omit `-ReusePairing` to scan and select a fresh pairing. Allow the launcher to flash and reconnect the board. At the start prompt, use the phone **speaker** near the AirPods for the first 20 seconds of the measured interval. Then stop the clip and listen to six isolated tones with the microphone active, closed, and reopened. Answer `yes` only when the indicated ear alone plays. Report `silent`, `both` or `wrong-side` as heard. A blank response leaves the result unverified.
+
+`-StereoRecovery` allows one delayed playback refresh after each final microphone STOP on the current connection. This may briefly interrupt output. The first close and cleanup close must each record one STOP, one refresh request and one completed rebuild. The runner rejects changes in the stream or mic state while you answer. Check `stereo_listening` in `summary.json` and keep the results ZIP. Skipping the full matrix is expected. A successful automation exit alone cannot establish what you heard.
+
+For normal use, combine `-StereoRecovery` with `-PairOnly`. The option is off on a new connection. To disable it while still connected send `:stereorecovery 0` on CDC after the runner exits. To compare with the default behavior on a fresh connection, omit `-StereoRecovery`. Use uppercase `K` for manual playback recovery. Lowercase `k` changes the USB sample rate.
+
+## Background and extended checks
+
+See the [November 7 task order](https://github.com/newrecycle/USBPods-Pico2W/blob/main/docs/LOCAL-AGENT-TASKS-20261107.md).
 Build firmware and run firmware/codec tests exclusively in GitHub Actions.
 After exact-source CI passes, use a short same-host comparison: 256 kbps baseline,
 isolated left/right tones across microphone close/open, 192 kbps duplex, both

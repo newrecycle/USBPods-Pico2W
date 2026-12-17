@@ -19,9 +19,11 @@ import wave
 import zipfile
 
 PREFIX = '[control] '
+RUNNER_FILES = ('live_test.py','live_audio.py','flash_candidate.py','Run-Test.ps1','live-requirements.txt')
 IDS = dict(zip('info scan scanlist scanstop pair connect disconnect settings uart debug game earpause stem gamelevel eldrate usbvol phvol connmode slot savedconnect saveddelete phonepair phonedisc phoneconnect relayaac uac1 rate44 bootconn pausedc swvol btnmode ldacq lhdcrate reboot telemetry savedlist'.split(), range(128,164)))
 IDS['eldstatus']=164
 IDS['profile']=165
+IDS['stereorecovery']=166
 IDS.update(noise=13, pvol=38, ca=40, aa=46, jitter=11)
 QUERIES = {'eldstatus':'eldstatus', 'status':'status', 'info':'info', 'settings':'settings', 'scanlist':'scanlist', 'savedlist':'savedlist'}
 
@@ -66,13 +68,14 @@ def restoration_commands(original, current):
     profile=lambda settings:(settings['eldrate'] or 2,int(bool(settings['usbset']&128)),settings['gamelevel'] or 1)
     if profile(original)!=profile(current):commands.append(('profile',profile(original)))
     for name in ('earpause','stem','debug','usbvol','phvol','btnmode','ldacq','lhdcrate'):
-        def value(settings):
-            if name in ('game','uart'):return int(bool(settings['usbset'] & (128 if name=='game' else 64)))
-            return settings[name]
-        if value(original)!=value(current):commands.append((name,value(original)))
+        if original[name]!=current[name]:commands.append((name,original[name]))
+    # 0 is the legacy spelling of manual mode. Restore a changed automatic
+    # mode last because switching the USB personality can re-enumerate CDC.
+    if original.get('connmode') in (2,3) and original['connmode']!=current.get('connmode'):
+        commands.append(('connmode',original['connmode']))
     return commands
 
-def connection_preflight(link,recorder,seconds=5):
+def connection_preflight(link,recorder,seconds=5,target_mac=None):
     """Require one continuous ready interval within a fixed setup budget."""
     deadline=time.monotonic()+15+seconds
     stable_since=None;start=None;resettles=0
@@ -81,6 +84,12 @@ def connection_preflight(link,recorder,seconds=5):
         recorder.log('connection-preflight.jsonl',{'phase':'settle' if start is None else 'measure','status':state,'encoder':encoder})
         if state.get('mic_watchdog_failed') or state.get('fault_hold') or not state.get('connected') or encoder.get('transition')=='failed':
             raise RuntimeError('Firmware failed while settling initial microphone/playback: '+str({'status':state,'encoder':encoder}))
+        if target_mac and state.get('peer','').upper()!=target_mac.upper():
+            raise RuntimeError('Connected headset changed during preflight')
+        for key in ('tx_packets','send_failures'):
+            value=state.get(key)
+            if type(value) is not int or not 0<=value<=0xffffffff:
+                raise RuntimeError('Missing or invalid playback counter during preflight: '+key)
         ready=(state.get('confirmed') and state.get('streaming') and state.get('codec')==4 and
                encoder.get('transition')=='ready' and not encoder.get('pending') and
                not state.get('mic_recovery_pending') and (not state.get('capture') or state.get('mic_started')))
@@ -90,9 +99,9 @@ def connection_preflight(link,recorder,seconds=5):
         elif start is None:
             start=state;stable_since=time.monotonic()
         elif time.monotonic()-stable_since>=seconds:
-            if not ((state.get('tx_packets',0)-start.get('tx_packets',0))&0xffffffff):
+            if not ((state['tx_packets']-start['tx_packets'])&0xffffffff):
                 raise RuntimeError('Playback state reported streaming but no media packets progressed')
-            if ((state.get('send_failures',0)-start.get('send_failures',0))&0xffffffff):
+            if ((state['send_failures']-start['send_failures'])&0xffffffff):
                 raise RuntimeError('Playback media submissions failed during connection preflight')
             return {'start':start,'end':state,'seconds':seconds,'resettles':resettles}
         time.sleep(.25)
@@ -109,9 +118,12 @@ def verify_manifest(root, manifest):
         raise ValueError('Invalid firmware path')
     if hashlib.sha256(firmware.read_bytes()).hexdigest() != manifest['firmware_sha256']:
         raise ValueError('Firmware hash does not match the verified candidate')
-    for name,digest in manifest.get('runner_files',{}).items():
+    files=manifest.get('runner_files')
+    if not isinstance(files,dict) or not set(RUNNER_FILES).issubset(files):
+        raise ValueError('Missing required runner file hashes in candidate manifest')
+    for name,digest in files.items():
         file=(root/name).resolve()
-        if file.parent!=root or hashlib.sha256(file.read_bytes()).hexdigest()!=digest:
+        if file.parent!=root or not file.is_file() or hashlib.sha256(file.read_bytes()).hexdigest()!=digest:
             raise ValueError('Bundle file is missing or changed: '+name)
     return firmware
 
@@ -166,6 +178,16 @@ class Recorder:
         for h in self.handles:
             try:h.close()
             except Exception:pass
+    def prepare_replug(self):
+        """Retire the sole setup reader before Windows re-enumerates the device."""
+        self.close()
+        if any(t.is_alive() for t in self.threads):
+            raise RuntimeError('Previous USB reader did not stop before replug')
+        self.handles.clear()
+        self.threads.clear()
+        self.latest.clear()
+        self.events=queue.Queue(maxsize=8192)
+        self.stop.clear()
 
 class Link:
     def __init__(self, port, recorder):
@@ -183,7 +205,7 @@ class Link:
         expected_value = int(command.split()[1]) if len(command.split())==2 or name=='profile' else 0
         if name in ('pvol','ca'):
             expected_value = 1 if expected_value else 2  # Firmware ACK uses wire enum.
-        pending = {'micstats','usbcapture','hidstats'} if name=='telemetry' else set()
+        pending = {'aacpsession','micstats','micunderrun','usbcapture','hidstats'} if name=='telemetry' else set()
         ack = None
         while time.monotonic()<deadline:
             try:obj=self.recorder.events.get(timeout=min(.25,max(.01,deadline-time.monotonic())))
@@ -240,6 +262,42 @@ def observe_peer_control(link, command, value, before, seconds=3):
         raise RuntimeError('Fresh peer notification differs from requested '+command+': '+str(last.get(command)))
     return False # Several AirPods control writes do not produce an echo.
 
+def identify_cdc(link,manifest):
+    link.recorder.handles.append(link.port)
+    link.recorder.serial_reader(link.port,'cdc.jsonl',True)
+    time.sleep(.5)
+    info=link.request('info')
+    if info.get('sha')!=manifest['sha'] or info.get('protocol')!=2:
+        raise RuntimeError('Running firmware does not match this verified bundle')
+    if 'variant' in manifest and info.get('variant')!=manifest['variant']:
+        raise RuntimeError('Running firmware build variant differs from this candidate')
+    if info.get('mic_decode')!=manifest['mic_decode']:raise RuntimeError('Wrong firmware variant')
+    return info
+
+def reopen_after_mode_change(previous,serial,ports,recorder,manifest):
+    # USB mode 2 hides audio until a headset connects. Switching to manual can
+    # change the descriptor after a 500 ms hold and a 150 ms soft disconnect.
+    # Release Windows' old handle even if the COM number stays the same.
+    recorder.prepare_replug()
+    time.sleep(1.5)
+    deadline=time.monotonic()+20
+    while time.monotonic()<deadline:
+        matches=[p for p in ports() if previous.serial_number and
+                 (p.vid,p.pid,p.serial_number)==(previous.vid,previous.pid,previous.serial_number)]
+        if len(matches)>1:raise RuntimeError('Ambiguous USBPods identity after replug')
+        if matches:
+            cdc=matches[0]
+            try:port=serial.Serial(cdc.device,115200,timeout=.1,write_timeout=3)
+            except (OSError,serial.SerialException):pass
+            else:
+                link=Link(port,recorder)
+                identify_cdc(link,manifest)
+                if link.request('settings').get('connmode')!=1:
+                    raise RuntimeError('Manual connection mode did not survive the USB replug')
+                return cdc,link
+        time.sleep(.25)
+    raise TimeoutError('Same USBPods did not return after switching to manual mode')
+
 def select_audio(sd, kind, explicit):
     devices=sd.query_devices()
     if explicit is not None:return explicit
@@ -287,6 +345,7 @@ def main():
     parser.add_argument('--session-only',action='store_true',help='Only a 45-second AAC-ELD/mic/USB session probe; omit the full feature matrix')
     parser.add_argument('--mic-close-only',action='store_true',help='One narrow 256/192-supported profile and manual left/right mic close/reopen check; no soak/game/reconnect matrix')
     parser.add_argument('--pair-only',action='store_true',help='Connect the selected AirPods and leave them connected for normal Windows audio use')
+    parser.add_argument('--stereo-recovery',action='store_true',help='Enable one delayed playback refresh after a final microphone STOP on this connection')
     parser.add_argument('--reuse-pairing',action='store_true',help='Reuse the current or uniquely selected saved bond without scanning or fresh pairing')
     parser.add_argument('--output',type=Path,default=Path.cwd())
     parser.add_argument('--noninteractive',action='store_true')
@@ -295,6 +354,8 @@ def main():
     if not 10<=args.soak_seconds<=1800:parser.error('--soak-seconds must be 10..1800')
     if args.pair_only and (args.session_only or args.phone_relay or args.mic_close_only):
         parser.error('--pair-only cannot be combined with an audio test mode')
+    if args.stereo_recovery and not (args.pair_only or args.mic_close_only):
+        parser.error('--stereo-recovery requires --pair-only or --mic-close-only')
     if args.phone_relay and args.noninteractive:parser.error('--phone-relay requires physical phone prompts')
     if args.phone_relay and args.session_only:parser.error('--session-only cannot include phone relay')
     if args.mic_close_only and (args.session_only or args.phone_relay or args.noninteractive):
@@ -322,25 +383,32 @@ def main():
         candidates=[p for p in ports if p.device==args.cdc] if args.cdc else [p for p in ports if p.vid==0xcafe]
         if len(candidates)!=1:raise RuntimeError('Select one Pico CDC port with --cdc COMx; inventory is in ports.json')
         cdc=candidates[0];port=serial.Serial(cdc.device,115200,timeout=.1,write_timeout=3)
-        recorder.handles.append(port);recorder.serial_reader(port,'cdc.jsonl',True);link=Link(port,recorder)
-        time.sleep(.5);info=link.request('info')
-        if info.get('sha')!=manifest['sha'] or info.get('protocol')!=2:raise RuntimeError('Running firmware does not match this verified bundle')
-        if 'variant' in manifest and info.get('variant')!=manifest['variant']:
-            raise RuntimeError('Running firmware build variant differs from this candidate')
-        if info.get('mic_decode')!=manifest['mic_decode']:raise RuntimeError('Wrong firmware variant')
+        link=Link(port,recorder)
+        info=identify_cdc(link,manifest)
         summary['hardware_run']=True;summary['hardware_phase']='firmware_identity_verified'
         summary['firmware']=info;result('firmware_identity','PASS',info)
         original=link.request('settings');summary['original_settings']=original
         summary['original_saved']=link.request('savedlist')
         # Descriptor mode changes require one explicit replug, before any pairing.
-        if not args.pair_only and original['connmode']!=1:
-            link.request('connmode 1')
         if info.get('uac1') or original['usbset']&8:
             if info.get('uac1'):link.request('uac1 0')
             if original['usbset']&8:link.request('rate44 0')
-            original=None # Keep intentional UAC2/manual/48k normalization for the rerun.
+            original=None # Keep intentional UAC2/48k normalization for the rerun.
             link.request('reboot')
             raise RuntimeError('Saved UAC2/48k mode. Replug the Pico and rerun; no AirPods pairing was attempted.')
+        if original['connmode']==2:
+            if not cdc.serial_number:
+                raise RuntimeError('Mode 2 requires a unique USB serial number before changing descriptors')
+            print('Waiting for the same Pico to expose its audio endpoints...',flush=True)
+            link.request('connmode 1')
+            link=None  # Never restore settings through an unverified replacement port.
+            try:cdc,link=reopen_after_mode_change(cdc,serial,list_ports.comports,recorder,manifest)
+            except Exception:
+                summary['restore_errors']=[{'command':'connmode 2','error':'Could not re-identify the board. Manual mode may remain active.'}]
+                raise
+            result('cdc_replug','PASS',{'port':cdc.device})
+        elif not args.pair_only and original['connmode']==3:
+            link.request('connmode 1')
         if info['mic_decode'] and not link.request('status').get('decoder_ready'):raise RuntimeError('Microphone decoder allocation failed; do not proceed with pairing')
         result('diagnostic_transport','PASS',{'transport':'usb-cdc','port':cdc.device,'log':'cdc.jsonl','includes':'application, AACP, codec, USB and firmware HID submission logs'})
         try:result('hid_connection','PASS',collect_hid(recorder,cdc))
@@ -373,7 +441,17 @@ def main():
         session=recorder.control_snapshot().get('aacpsession',{})
         result('aacp_handshake','PASS' if session.get('open') and session.get('handshake_ack') else 'UNVERIFIED',
                {'session':session,'reason':'Peer traffic and locally submitted initialization do not independently establish a handshake acknowledgment'})
-        result('connection_preflight','PASS',connection_preflight(link,recorder))
+        preflight=connection_preflight(link,recorder,target_mac=chosen['mac'])
+        result('connection_preflight','PASS',preflight)
+        state=preflight['end']
+        if args.stereo_recovery:
+            link.request('stereorecovery 1')
+            state=link.request('status')
+            if (state.get('stereo_recovery')!=1 or not state.get('confirmed')
+                    or state.get('peer','').upper()!=chosen['mac'].upper()):
+                raise RuntimeError('Stereo recovery was not enabled on the selected AirPods')
+            result('stereo_recovery_enabled','PASS',{'scope':'current AACP connection'})
+            print('Stereo recovery enabled until disconnect. Playback may briefly pause after microphone close.',flush=True)
         if args.pair_only:
             summary['hardware_phase']='paired_for_use'
             result('audio_matrix','SKIP','Pairing only')
@@ -396,6 +474,13 @@ def main():
                 from live_audio import run_matrix
                 summary['hardware_phase']='audio_matrix_attempted'
                 run_matrix(args,root,link,recorder,select_audio,result,prompt,chosen['mac'])
+                if args.mic_close_only:
+                    checks=[phase+'_'+side for phase in ('mic_active','mic_closed','mic_reopened')
+                            for side in ('left','right')]
+                    checks.extend(('mic_close_endpoint','mic_close_reopen_duplex','capture_close'))
+                    outcomes={name:summary['tests'].get(name,{}).get('status','UNVERIFIED') for name in checks}
+                    states=set(outcomes.values())
+                    result('stereo_listening','FAIL' if 'FAIL' in states else 'PASS' if states=={'PASS'} else 'UNVERIFIED',outcomes)
                 audio_ok=True
                 summary['hardware_phase']='audio_matrix_finished'
             except Exception as e:
@@ -483,6 +568,8 @@ def main():
             try:
                 time.sleep(2.5) # Allow the existing debounced settings writer to run.
                 summary['restored_settings']=link.request('settings',timeout=2)
+                for command,_ in restoration_commands(original,summary['restored_settings']):
+                    restore.append({'command':command,'error':'Setting still differs after restoration'})
             except Exception as e:restore.append({'command':'settings','error':str(e)})
         recorder.close();summary['collector_errors']=recorder.errors
         summary['complete']=bool(summary['tests']) and all(x['status']=='PASS' for x in summary['tests'].values()) and not recorder.errors and not summary.get('restore_errors')

@@ -4,6 +4,7 @@
 #include <stdint.h>
 void aacp_mic_init(void);             /* BT context, after sdp_init */
 void aacp_mic_poll(void);             /* main, with BT async lock held */
+bool aacp_mic_set_stereo_recovery(bool enabled); /* current AACP session, BT lock held */
 void aacp_mic_set_capture(bool on);   /* USB IRQ: atomic publication only */
 bool aacp_mic_capture(void);
 uint32_t aacp_mic_generation(void);

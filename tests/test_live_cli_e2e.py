@@ -45,13 +45,18 @@ void profile_wire(unsigned rate,unsigned game,unsigned level,unsigned vbr,uint32
 
 def load_module(name,path):
     spec=importlib.util.spec_from_file_location(name,path)
-    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    module=importlib.util.module_from_spec(spec)
+    # The workflow uploads this same directory after testing. A normal
+    # import used to add two untracked Linux bytecode files to the Windows ZIP.
+    with mock.patch.object(sys,'dont_write_bytecode',True):
+        spec.loader.exec_module(module)
     return module
 
 
 def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceiling=256000):
     import numpy as np
     streams=[];ports=[];handles=[];commands=[]
+    reuse=case in ('stereo-recovery','pair-recovery')
     class Clock:
         now=0
         def monotonic(self):return self.now+REAL_TIME.monotonic()-wall_start
@@ -68,23 +73,37 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
     wall_start=REAL_TIME.monotonic();clock=Clock()
     class Device:
         connected=False;failed=False;generation=0;was_capture=False;tx=0;revision=1
+        stereo=0;stops=0;requests=0;refresh_due=None
         control_tx=0;last_id=0;last_value=0
         connect_calls=0
         def __init__(self):
             self.settings=dict(usbset=33,slot=1,connmode=1,usbvol=100,phvol=100,
                 gamelevel=1,eldrate=2,earpause=0,stem=0,debug=0,btnmode=1,ldacq=2,lhdcrate=2)
+            if case=='automatic-mode':self.settings['connmode']=3
+            if case in ('hidden-audio','hidden-pair'):self.settings['connmode']=2
+            if case=='pair-recovery':self.connected=True
             self.original=dict(self.settings);self.controls=dict(noise=2,pvol=1,ca=1,aa=50)
             self.sequences=[0]*5;self.opened_at=None
         def capture(self):
             active=case=='external-capture' or any(s.is_input for s in streams)
-            if active!=self.was_capture:self.generation+=1;self.was_capture=active
+            if active!=self.was_capture:
+                self.generation+=1;self.was_capture=active
+                if not active and self.connected:
+                    self.stops+=1
+                    if self.stereo:self.refresh_due=clock.now+.8
             return active
         def mic_fault(self):
             return case=='mic-watchdog' and self.opened_at is not None and clock.now-self.opened_at>=3
         def status(self):
             if case=='session-peer-timeout' and self.opened_at is not None and clock.now-self.opened_at>=30:self.connected=False
             self.tx+=int(self.connected)
+            if self.refresh_due is not None and clock.now>=self.refresh_due:
+                self.refresh_due=None
+                self.requests+=1
+                if case!='missing-refresh':self.revision+=1
             return dict(kind='status',connected=int(self.connected),confirmed=int(self.connected),
+                mic_audio_seen=int(self.capture()),stereo_recovery=self.stereo,stereo_pending=int(self.refresh_due is not None),
+                stereo_requests=self.requests,mic_stops=self.stops,
                 streaming=int(self.connected),codec=4 if self.connected else 0,peer=PEER,
                 capture=int(self.capture()),decoder_ready=1,tx_packets=self.tx,send_failures=0,
                 fault_hold=int(self.failed),mic_started=int(self.connected and self.capture()),
@@ -99,7 +118,7 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
             jitter=60 if game and s['gamelevel']==2 else 90 if game else 150
             return dict(kind='eldstatus',ready=int(self.connected),pending=0,
                 transition='failed' if self.failed else 'ready',requested_revision=self.revision,
-                built_revision=self.revision,active_bitrate=p[0],active_vbr=0,active_sbr=0,
+                built_revision=self.revision,rebuilds=self.revision,active_bitrate=p[0],active_vbr=0,active_sbr=0,
                 active_slots=p[3],input_rate=p[4],negotiated_bitrate=ceiling,negotiated_vbr=1,duplex_cbr=1,
                 selected_rate=s['eldrate'],game=int(game),gamelevel=s['gamelevel'],
                 desired_bitrate=p[0],active_jitter=jitter,desired_jitter=jitter,
@@ -114,15 +133,19 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
             if name=='settings':return [dict(kind='settings',**self.settings)]
             if name=='status':return [self.status()]
             if name=='eldstatus':return [self.eld()]
-            if name=='savedlist':return [dict(kind='savedlist',items=[])]
+            if name=='savedlist':
+                items=[dict(index=3,mac=PEER,name='Simulated AirPods')] if reuse else []
+                return [dict(kind='savedlist',items=items)]
             if name=='scanlist':return [dict(kind='scanlist',items=[dict(index=0,mac=PEER,name='Simulated AirPods',rssi=-20)])]
             if name=='pair' and case=='pair-rejected':return [dict(kind='error',error='simulated pair rejection')]
-            if name in ('pair','connect'):
+            if name in ('pair','connect','savedconnect'):
+                if name=='savedconnect':assert c[1]==3
                 self.connected=True;self.failed=False;self.generation+=1
                 if name=='connect':
                     self.connect_calls+=1
                     if case=='reconnect-fault' and self.connect_calls==2:self.connected=False;self.failed=True
             elif name=='disconnect':self.connected=False;self.generation+=1
+            elif name=='stereorecovery':self.stereo=c[1]
             elif name=='profile':
                 assert len(streams)==2 or not streams # Matrix or cleanup.
                 self.settings.update(eldrate=c[1],gamelevel=c[3],usbset=(self.settings['usbset']&~128)|(128 if c[2] else 0))
@@ -144,13 +167,15 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
                   dict(kind='micstats',errors=0,au_drop=0,pcm_drop=0,generation=self.generation,capture=active,decoded=n,
                        clock_windows=1,measured_rate=64000,coding_rate=48000,pcm_rate=64000),
                   dict(kind='usbcapture',missing_samples=0,short_writes=0,running=active,pcm_samples=int(clock.now*64000)+1),
-                  dict(kind='hidstats',presses=1,releases=1)]
+                  dict(kind='micunderrun',after_prime=0,rebuffers=0),dict(kind='hidstats',presses=1,releases=1)]
             if case=='missing-counter':del data[2]['missing_samples']
             return [ack]+data if len(commands)%2 else data+[ack]
     device=Device()
     class Port:
-        def __init__(self,*args,**kwargs):self.rx=queue.Queue();self.closed=False;ports.append(self)
+        def __init__(self,*args,**kwargs):self.rx=queue.Queue();self.closed=False;self.device=args[0];ports.append(self)
         def write(self,raw):
+            if case in ('hidden-audio','hidden-pair') and len(ports)==1 and device.settings['connmode']==1:
+                raise OSError('initial CDC handle lost due to descriptor replug')
             if case=='usb-lost' and device.opened_at is not None and clock.now-device.opened_at>=5:
                 raise OSError('simulated USB device removed')
             objects=device.reply(raw)
@@ -183,25 +208,37 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
         check_input_settings=lambda **kw:None,check_output_settings=lambda **kw:None,
         RawInputStream=Stream,RawOutputStream=Stream)
     cdc=types.SimpleNamespace(device='COM_SIM',vid=0xcafe,pid=1,serial_number='correct',description='simulation')
-    list_ports=types.ModuleType('serial.tools.list_ports');list_ports.comports=lambda:[cdc]
+    def comports():
+        if case in ('hidden-audio','hidden-pair') and device.settings['connmode']==1:
+            assert ports[0].closed
+            return [types.SimpleNamespace(**{**vars(cdc),'serial_number':'different'}),
+                    types.SimpleNamespace(**{**vars(cdc),'device':'COM_NEW'})]
+        return [cdc]
+    list_ports=types.ModuleType('serial.tools.list_ports');list_ports.comports=comports
     serial=types.ModuleType('serial');serial.Serial=Port
     serial_tools=types.ModuleType('serial.tools');serial_tools.list_ports=list_ports
     hid=types.SimpleNamespace(device=Hid,enumerate=lambda *args:[dict(path=b'wrong-hid',serial_number='other'),dict(path=b'correct-hid',serial_number='correct')])
     modules={'serial':serial,'serial.tools':serial_tools,'serial.tools.list_ports':list_ports,'hid':hid,'sounddevice':sd,'live_audio':audio}
     args=['live_test.py','--manifest',str(manifest_path),'--cdc','COM_SIM','--duration','5','--soak-seconds','10','--output',str(output)]
     session_case=case in ('session-only','session-peer-timeout','session-no-ack')
-    if case in ('pair-only','wrong-variant','wrong-target'):args+=['--pair-only']
+    if case in ('pair-only','pair-recovery','hidden-pair','wrong-variant','wrong-target'):args+=['--pair-only']
     if case=='wrong-target':args+=['--target-name','Absent earphones']
     if session_case:args+=['--session-only']
-    if case=='mic-close-only':args+=['--mic-close-only']
-    def answer(message):return '0' if 'Enter the index' in message else ''
+    focused=case in ('mic-close-only','stereo-recovery','missing-refresh','automatic-mode','hidden-audio')
+    if focused:args+=['--mic-close-only']
+    if reuse:args+=['--reuse-pairing']
+    if case in ('stereo-recovery','missing-refresh','pair-recovery'):args+=['--stereo-recovery']
+    def answer(message):
+        if 'Enter the index' in message:return '0'
+        if case=='stereo-recovery' and ': tone is ' in message:return 'yes'
+        return ''
     log=io.StringIO()
     with mock.patch.dict(sys.modules,modules),mock.patch.object(sys,'argv',args),mock.patch('builtins.input',answer),mock.patch.object(live,'time',clock),mock.patch.object(audio,'time',clock),contextlib.redirect_stdout(log):
         code=live.main()
     root=next(output.glob('USBPods-results-*'))
     if root.suffix=='.zip':root=root.with_suffix('')
     summary=json.loads((root/'summary.json').read_text());tests=summary['tests']
-    failed=case in ('wrong-variant','wrong-target','missing-counter','identity-mismatch','pair-rejected','start-rejected','mic-watchdog','normalize','usb-lost','reconnect-fault','session-peer-timeout')
+    failed=case in ('missing-refresh','wrong-variant','wrong-target','missing-counter','identity-mismatch','pair-rejected','start-rejected','mic-watchdog','normalize','usb-lost','reconnect-fault','session-peer-timeout')
     assert code==(2 if failed else 0),(case,code,log.getvalue()[-1200:])
     assert summary['automated_pass']==(not failed)
     assert not summary['complete'] # Physical observations remain UNVERIFIED.
@@ -210,7 +247,15 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
         assert all('simulated USB device removed' in e for e in summary['collector_errors'])
     else:assert not summary['collector_errors'] and not summary.get('restore_errors')
     assert all(p.closed for p in ports) and all(h.closed for h in handles) and not streams
-    if not failed and not session_case and case not in ('mic-close-only','pair-only'):
+    if reuse:
+        assert tests['saved_pairing_reuse']['status']=='PASS'
+        assert not any(c.startswith(('scan','pair ','disconnect','saveddelete ')) for c in commands)
+        assert commands.count('savedconnect 3')==int(case=='stereo-recovery')
+    if case in ('hidden-pair','hidden-audio'):
+        assert tests['cdc_replug']['status']=='PASS'
+        assert [port.device for port in ports]==['COM_SIM','COM_NEW']
+        assert commands.count('info')==2 and device.settings==device.original
+    if not failed and not session_case and not focused and case not in ('pair-only','pair-recovery','hidden-pair'):
         for key in ('eld256','eld192','game_stable','game_latency','restore256','duplex_soak','capture_reconnect_1','capture_reconnect_2','capture_reconnect_3'):
             assert tests[key]['status']=='PASS',(case,key,tests[key])
         assert tests['eld320']['status']==('PASS' if ceiling>=320000 else 'SKIP')
@@ -227,12 +272,23 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
         assert tests['run']['status']=='FAIL' and not any(c.startswith('pair ') for c in commands)
         assert not list(root.glob('*.wav'))
         if case=='wrong-variant':assert commands==['info','status','eldstatus','telemetry','savedlist']
-    if case=='pair-only':
+    if case in ('pair-only','pair-recovery','hidden-pair'):
+        assert device.stereo==int(case=='pair-recovery')
         assert summary['hardware_phase']=='paired_for_use' and device.connected
         assert tests['targeted_connection']['status']=='PASS' and tests['audio_matrix']['status']=='SKIP'
         assert device.settings==device.original and not list(root.glob('*.wav'))
         assert not any(c.startswith(('earpause ','stem ','profile ','phonedisc')) for c in commands)
-    if case=='mic-close-only':
+    if case=='missing-refresh':
+        assert tests['stereo_listening']['status']=='FAIL'
+        assert tests['mic_close_endpoint']['status']=='FAIL'
+        assert 'rebuilds' in str(tests['mic_close_endpoint']['detail']['errors'])
+        assert 'mic_closed_left' not in tests
+    if focused and not failed:
+        assert tests['stereo_listening']['status']==('PASS' if case=='stereo-recovery' else 'UNVERIFIED')
+        assert device.settings==device.original
+        if case=='stereo-recovery':
+            assert device.requests==2 and device.stops==2
+            assert tests['stereo_recovery_enabled']['status']=='PASS'
         assert tests['restore256']['status']=='PASS'
         assert tests['mic_close_endpoint']['status']=='PASS'
         assert tests['mic_close_reopen_duplex']['status']=='PASS'
@@ -286,8 +342,13 @@ if __name__=='__main__':
         candidate=options.candidate.resolve() if options.candidate else base/'candidate'
         if not options.candidate:
             candidate.mkdir();(candidate/'fixture.uf2').write_bytes(b'simulation only')
+            files={}
+            for name in ('live_test.py','live_audio.py','flash_candidate.py','Run-Test.ps1','live-requirements.txt'):
+                script=(ROOT/'tools'/name).read_bytes()
+                (candidate/name).write_bytes(script)
+                files[name]=hashlib.sha256(script).hexdigest()
             (candidate/'candidate.json').write_text(json.dumps(dict(hardware_test_candidate=True,sha='a'*40,mic_decode=True,
-                variant='fixture:rpi0065',firmware='fixture.uf2',firmware_sha256=hashlib.sha256(b'simulation only').hexdigest())))
+                variant='fixture:rpi0065',firmware='fixture.uf2',runner_files=files,firmware_sha256=hashlib.sha256(b'simulation only').hexdigest())))
         runner_dir=candidate if options.candidate else ROOT/'tools'
         live=load_module('e2e_live_test',runner_dir/'live_test.py');audio=load_module('e2e_live_audio',runner_dir/'live_audio.py')
         manifest_path=candidate/'candidate.json';manifest=json.loads(manifest_path.read_text());live.verify_manifest(candidate,manifest)
@@ -297,11 +358,18 @@ if __name__=='__main__':
         lib=ctypes.CDLL(str(base/'parser.so'));lib.parse_wire.argtypes=[ctypes.c_char_p,ctypes.c_uint,ctypes.POINTER(ctypes.c_uint8)]
         lib.profile_wire.argtypes=[ctypes.c_uint]*4+[ctypes.POINTER(ctypes.c_uint32)]
         results=[]
-        for case,ceiling in [('pair-only',256000),('wrong-variant',256000),('wrong-target',256000),('missing-counter',256000),('complete',256000),('complete-320',320000),('external-capture',256000),('no-control-echo',256000),('off-unavailable',256000),('session-only',256000),('mic-close-only',256000),('session-peer-timeout',256000),('session-no-ack',256000),
+        for case,ceiling in [('hidden-pair',256000),('hidden-audio',256000),('pair-recovery',256000),('stereo-recovery',256000),('missing-refresh',256000),('automatic-mode',256000),
+                             ('pair-only',256000),('wrong-variant',256000),('wrong-target',256000),('missing-counter',256000),('complete',256000),('complete-320',320000),('external-capture',256000),('no-control-echo',256000),('off-unavailable',256000),('session-only',256000),('mic-close-only',256000),('session-peer-timeout',256000),('session-no-ack',256000),
                              ('identity-mismatch',256000),('pair-rejected',256000),('start-rejected',256000),('mic-watchdog',256000),('normalize',256000),('usb-lost',256000),('reconnect-fault',256000)]:
             d=out/case;d.mkdir(exist_ok=False)
             result=run_case(live,audio,manifest_path,manifest,lib.parse_wire,lib.profile_wire,d,case,ceiling)
             results.append(result);print('PASS '+case,flush=True)
+        if options.candidate:
+            expected={'candidate.json',manifest['firmware'],*manifest['runner_files']}
+            actual={str(p.relative_to(candidate)) for p in candidate.rglob('*') if p.is_file()}
+            assert expected==actual,('unexpected candidate contents',expected^actual)
+            assert json.loads(manifest_path.read_text())==manifest
+            live.verify_manifest(candidate,manifest)
         report=dict(simulated=True,physical_acceptance=False,candidate_sha=manifest['sha'],results=results)
         (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
         print(f'{len(results)} CLI end-to-end scenarios passed; {out/"summary.json"}')

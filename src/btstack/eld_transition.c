@@ -26,6 +26,10 @@ unsigned eld_transition_suspended(eld_transition *s) {
       Cancel that START into one bounded rebuild, matching the unmanaged
       early-START cancellation, instead of idling until the 3 s deadline
       aborts the transition and drops the ACL. */
+   /* More SUSPENDs must not keep resetting the phase deadline and
+      replenishing the START retry budget for the same transition. */
+   if(s->suspend_replayed)return ELD_NOTHING;
+   s->suspend_replayed=true;
    s->start_inflight=false;s->phase=ELD_REBUILD;
    return ELD_STOP|ELD_BUILD;
  }
@@ -38,6 +42,7 @@ unsigned eld_transition_suspended(eld_transition *s) {
 unsigned eld_transition_started(eld_transition *s) {
  if(s->phase!=ELD_WAIT_START)return ELD_NOTHING;
  s->start_inflight=false;
+ s->suspend_replayed=false;
  if(s->requested!=s->built) {
    s->phase=ELD_WAIT_SUSPEND;s->managed=true;
    return ELD_STOP|ELD_SUSPEND;

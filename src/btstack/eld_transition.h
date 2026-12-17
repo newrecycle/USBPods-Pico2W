@@ -12,7 +12,7 @@ enum eld_action {
 typedef struct {
  eld_phase phase;
  uint32_t requested,built;
- bool managed,start_inflight;
+ bool managed,start_inflight,suspend_replayed;
  uint8_t start_retries;
 } eld_transition;
 void eld_transition_reset(eld_transition*);

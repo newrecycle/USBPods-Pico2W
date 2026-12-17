@@ -84,6 +84,12 @@ int main(void) {
  a2dp_source_main_work();
  assert(rebuild_calls==f2_rebuilds+1 && starts==f2_starts+1 && !disconnects);
  assert(src_eld_change.phase==ELD_WAIT_START && !is_streaming);
+ uint32_t restart_deadline=src_eld_change_timer.deadline;
+ advance(400);
+ src_stream_suspend_accepted();a2dp_source_main_work();
+ assert(src_eld_change.phase==ELD_WAIT_START && starts==f2_starts+1 && rebuild_calls==f2_rebuilds+1);
+ assert(src_eld_change_timer.deadline==restart_deadline);
+ assert(src_eld_signaling_rejected(AVDTP_SI_SUSPEND) && !disconnects);
  src_stream_start_accepted();
  assert(is_streaming && !disconnects && src_eld_change.phase==ELD_READY);
  advance(500);assert(jitters==1 && last_jitter==150);
@@ -112,6 +118,7 @@ int main(void) {
 
  // No SUSPEND response: repeated settings cannot move the original deadline.
  connected();request(1,true,1);uint32_t deadline=src_eld_change_timer.deadline;
+ assert(src_eld_signaling_rejected(AVDTP_SI_START) && !disconnects);
  advance(2500);request(3,true,2);assert(src_eld_change_timer.deadline==deadline);
  advance(500);assert(disconnects==1 && src_eld_error_stage==4 && !rebuild_calls);
 
@@ -285,6 +292,7 @@ names = ['a2dp_demo_timer_stop', 'a2dp_demo_timer_pause', 'src_eld_cancel_timer'
          'src_eld_change_timeout', 'src_eld_arm_timer', 'src_eld_abort',
          'src_start_stream', 'src_eld_execute', 'src_eld_signaling_rejected',
          'src_jitter_handler', 'a2dp_source_queue_jitter', 'src_request_eld_change', 'a2dp_source_apply_eld_rate', 'a2dp_source_recover_eld_stream',
+         'a2dp_source_stable_eld',
          'src_eld_initialize', 'src_eld_encode_work', 'a2dp_source_main_work', 'src_pump_start', 'src_pump_start_pending', 'src_stream_start_accepted', 'src_stream_suspend_accepted']
 with tempfile.TemporaryDirectory() as temp:
     path = Path(temp)

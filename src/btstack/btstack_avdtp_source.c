@@ -1770,6 +1770,11 @@ static bool src_eld_signaling_rejected(uint8_t signal) {
     }
     if(cur_codec!=CODEC_ID_AACELD || (signal!=AVDTP_SI_START && signal!=AVDTP_SI_SUSPEND))return false;
     if(eld_transition_busy(&src_eld_change)) {
+        /* A delayed rejection of the previous step must not abort the
+           command that has since taken ownership of the stream. */
+        if(signal==AVDTP_SI_SUSPEND && src_eld_change.phase!=ELD_WAIT_SUSPEND)return true;
+        if(signal==AVDTP_SI_START && (src_eld_change.phase!=ELD_WAIT_START ||
+                                    !src_eld_change.start_inflight))return true;
         src_eld_abort(signal==AVDTP_SI_START?2:1,0x100u|signal);return true;
     }
     (void)eld_transition_rejected(&src_eld_change);return false;
@@ -1983,6 +1988,17 @@ static void src_request_eld_change(bool force) {
 
 void a2dp_source_apply_eld_rate(void){src_request_eld_change(false);}
 void a2dp_source_recover_eld_stream(void){src_request_eld_change(true);}
+
+/* Read under the BT lock. A new encoder also supersedes an outstanding
+   recovery when a profile change or a manual K completed during the delay. */
+bool a2dp_source_stable_eld(uint32_t *rebuilds) {
+    if (cur_codec != CODEC_ID_AACELD || !a2dp_is_connected_flag ||
+        !src_stream_established || !is_streaming || !handleAAC ||
+        src_fault_hold || src_user_dc_hold || src_eld_setup_pending ||
+        src_eld_reset_pending || src_eld_change.phase != ELD_READY) return false;
+    *rebuilds = src_eld_rebuilds;
+    return true;
+}
 
 static void src_eld_initialize(void) {
     /* Only the main loop calls this, with the CYW43 context lock held.
@@ -3619,7 +3635,8 @@ static void packet_handler_inner(uint8_t packet_type, uint16_t channel, uint8_t 
                 case AVDTP_SI_CLOSE:
                     src_codec_setup_pending=0;src_codec_early_start=false;
                     printf("Stream released.\n");
-                    src_eld_early_start=false;
+                    src_eld_link_reset();
+                    src_suspend_ms=0;
                     a2dp_demo_timer_stop(&media_tracker);
                     is_streaming = false;
                     src_stream_established = false;
@@ -3691,7 +3708,8 @@ static void packet_handler_inner(uint8_t packet_type, uint16_t channel, uint8_t 
             break;
         case AVDTP_SUBEVENT_STREAMING_CONNECTION_RELEASED:
             src_codec_setup_pending=0;src_codec_early_start=false;
-            src_eld_early_start=false;
+            src_eld_link_reset();
+            src_suspend_ms=0;
             l2cap_set_flushable_local_cid(0);   /* stale cid must never mark a
                                                    later channel flushable */
             a2dp_demo_timer_stop(&media_tracker);
@@ -3862,7 +3880,7 @@ bool a2dp_source_console_key(char cmd){
             aap_cycle_jitter();
             break;
         case 'K':   /* kick: manual suspend->rebuild->restart (mute recovery) */
-            printf("manual stream refresh (k)\n");
+            printf("manual stream refresh (K)\n");
             a2dp_source_recover_eld_stream();
             break;
         case 'U':

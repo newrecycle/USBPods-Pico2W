@@ -60,8 +60,8 @@ class RunnerAudit(unittest.TestCase):
                 self.last=next(self.states,self.last)
                 return self.last
         for before,states,want,closed in [
-            (True,[{'capture':1},{'capture':0}],'PASS',True),
-            (False,[{'capture':1},{'capture':0}],'PASS',True),
+            (True,[{'capture':1},{'capture':0,'mic_started':0,'mic_recovery_pending':0,'stereo_pending':0,'connected':1,'confirmed':1}],'PASS',True),
+            (False,[{'capture':1},{'capture':0,'mic_started':0,'mic_recovery_pending':0,'stereo_pending':0,'connected':1,'confirmed':1}],'PASS',True),
             (True,[{'capture':1}],'SKIP',False),
             (False,[{'capture':1}],'UNVERIFIED',False),
             (True,[{}],'UNVERIFIED',False),
@@ -74,6 +74,39 @@ class RunnerAudit(unittest.TestCase):
                 self.assertEqual(details['capture_active_before_runner'],before)
                 self.assertEqual(details['firmware_capture_closed'],closed)
                 self.assertFalse(details['runner_exclusive_ownership_verified'])
+
+    def test_usb_close_alone_cannot_establish_stopped_microphone(self):
+        stopped=dict(capture=0,connected=1,confirmed=1,mic_started=0,mic_recovery_pending=0,stereo_pending=0)
+        class Link:
+            def __init__(self,states):self.states=iter(states);self.latest=None
+            def request(self,command):
+                self.latest=next(self.states,self.latest)
+                return self.latest
+        pending=dict(stopped,mic_started=1,mic_recovery_pending=1)
+        for states,want in [
+            ([pending],'FAIL'),([dict(stopped,stereo_pending=1)],'FAIL'),
+            ([dict(stopped,connected=0)],'FAIL'),([{'capture':0}],'UNVERIFIED'),
+            ([pending,dict(stopped,stereo_pending=1),stopped],'PASS')
+        ]:
+            with self.subTest(states=states),mock.patch.object(live_audio,'time',Clock()):
+                outcome,detail=live_audio.capture_close_state(Link(states),False,seconds=.75)
+                self.assertEqual(outcome,want)
+                self.assertEqual(detail['state'],states[-1])
+
+    def test_close_requires_same_headset_stopped_mic_and_exactly_one_refresh(self):
+        def endpoint(active,n):
+            return dict(status=dict(connected=1,confirmed=1,streaming=1,codec=4,peer='A1',
+                        mic_stops=n,stereo_recovery=1,stereo_requests=n,stereo_pending=0,
+                        mic_recovery_pending=0,mic_started=active,capture=active,mic_audio_seen=active),
+                        micstats=dict(capture=active),usbcapture=dict(running=active),eldstatus=dict(rebuilds=n))
+        start=endpoint(1,0xffffffff)
+        self.assertEqual(live_audio.close_transition_errors(start,endpoint(0,0),True,'a1'),[])
+        for section,key,value in [('status','peer','a2'),('status','mic_started',1),('status','mic_stops',1),
+                                  ('usbcapture','running',1),('micstats','capture',1),('eldstatus','rebuilds',1),
+                                  ('status','stereo_requests',0xffffffff),('status','stereo_recovery',0)]:
+            end=endpoint(0,0)
+            end[section][key]=value
+            self.assertTrue(live_audio.close_transition_errors(start,end,True,'a1'),key)
 
     def test_pre_measure_retry_wait_must_resettle_and_remain_visible(self):
         profile=live_audio.PROFILES[-1]
@@ -117,6 +150,12 @@ class RunnerAudit(unittest.TestCase):
         after['usbcapture']['pcm_samples']=20000
         after['status']['tx_packets']=250
         self.assertEqual(live_audio.health(base,after),[])
+        for section,key in [('status','mic_started'),('status','mic_audio_seen'),('status','capture'),
+                            ('usbcapture','running'),('micstats','capture')]:
+            change=json.loads(json.dumps(base))
+            del change[section][key]
+            self.assertTrue(live_audio.health(change,after),key)
+            self.assertTrue(live_audio.health(base,change),key)
         for key in ('mic_retry_count','mic_restarts','mic_watchdog_failures'):
             change=json.loads(json.dumps(after));change['status'][key]=1
             self.assertTrue(any(key in item for item in live_audio.health(base,change)),key)
@@ -148,11 +187,16 @@ class RunnerAudit(unittest.TestCase):
     def test_hash_check_detects_changed_packaged_runner(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);fw=root/'test.uf2';fw.write_bytes(b'uf2 fixture')
-            script=root/'live_test.py';script.write_bytes(b'known runner')
+            for name in live_test.RUNNER_FILES:(root/name).write_bytes(b'known runner')
+            script=root/'live_test.py'
             manifest=dict(hardware_test_candidate=True,sha='b'*40,firmware=fw.name,
                 firmware_sha256=hashlib.sha256(fw.read_bytes()).hexdigest(),
-                runner_files={'live_test.py':hashlib.sha256(script.read_bytes()).hexdigest()})
+                runner_files={name:hashlib.sha256(script.read_bytes()).hexdigest() for name in live_test.RUNNER_FILES})
             self.assertEqual(live_test.verify_manifest(root,manifest),fw)
+            partial=manifest['runner_files'].copy()
+            del partial['flash_candidate.py']
+            with self.assertRaisesRegex(ValueError,'required runner'):
+                live_test.verify_manifest(root,dict(manifest,runner_files=partial))
             script.write_text('tampered script')
             with self.assertRaisesRegex(ValueError,'Bundle file'):
                 live_test.verify_manifest(root,manifest)

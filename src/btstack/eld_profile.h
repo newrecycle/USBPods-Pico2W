@@ -22,3 +22,4 @@ typedef struct {
  uint32_t encode_last_us,encode_max_us;
 } eld_runtime_status;
 void a2dp_source_eld_status(eld_runtime_status*);
+bool a2dp_source_stable_eld(uint32_t *rebuilds);

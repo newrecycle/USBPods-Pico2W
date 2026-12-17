@@ -64,6 +64,7 @@ class MatrixReplay(unittest.TestCase):
         class Link:
             def __init__(self):
                 self.connected=True;self.failed=False;self.revision=1;self.commands=[]
+                self.was_active=False;self.stops=0
                 self.settings=dict(eldrate=3,gamelevel=2,usbset=33)
                 self.profile=('initial',3,False,2,256000,0,0,9)
             def request(self,cmd,timeout=None):
@@ -84,7 +85,12 @@ class MatrixReplay(unittest.TestCase):
                     assert capture_active() and len(streams)==2
                     self.connected=False;return {}
                 if cmd=='connect':self.connected=True;return {}
-                if cmd=='status':return dict(connected=self.connected,confirmed=int(self.connected),streaming=int(self.connected and not refreshing()),
+                if cmd=='status':
+                    active=capture_active()
+                    if self.was_active and not active:self.stops+=1
+                    self.was_active=active
+                    return dict(connected=self.connected,confirmed=int(self.connected),streaming=int(self.connected and not refreshing()),
+                    mic_audio_seen=int(active),stereo_recovery=0,stereo_pending=0,stereo_requests=0,mic_stops=self.stops,
                     relay_connected=int(relay),relay_streaming=int(relay),
                     capture=int(capture_active()),codec=4 if self.connected else 0,fault_hold=int(self.failed),
                     mic_started=int(self.connected and capture_active()),mic_recovery_pending=0,mic_restarts=0,mic_watchdog_failures=0,
@@ -94,7 +100,7 @@ class MatrixReplay(unittest.TestCase):
                 if cmd=='eldstatus':
                     p=self.profile
                     return dict(ready=int(self.connected),pending=int(refreshing()),transition='off' if self.failed else 'wait-start' if refreshing() else 'ready',
-                        input_rate=48000,requested_revision=self.revision,built_revision=self.revision,
+                        input_rate=48000,requested_revision=self.revision,built_revision=self.revision,rebuilds=self.revision,
                         selected_rate=self.settings['eldrate'],game=int(bool(self.settings['usbset']&128)),
                         gamelevel=self.settings['gamelevel'],desired_bitrate=p[4],
                         active_bitrate=p[4],active_vbr=p[5],active_sbr=p[6],active_slots=p[7],
