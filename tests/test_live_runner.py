@@ -303,8 +303,8 @@ class Contracts(unittest.TestCase):
         header=(ROOT/'src/control_command.h').read_text()
         body=header.split('CONTROL_INFO=128,',1)[1].split('};',1)[0]
         enums=['INFO']+[part.strip().removeprefix('CONTROL_') for part in body.replace('\n','').split(',') if part.strip()]
-        self.assertEqual(len(enums),38)
-        for offset,name in enumerate(enums):self.assertEqual(live.IDS[name.lower()],128+offset)
+        self.assertEqual(len(enums),39)
+        for offset,name in enumerate(enums):self.assertEqual(live.IDS[name.lower().replace('_','')],128+offset)
     def test_profile_requires_applied_state(self):
         p=live_audio.PROFILES[0]
         s=dict(ready=1,pending=0,transition='ready',input_rate=48000,requested_revision=2,built_revision=2,

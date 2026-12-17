@@ -22,6 +22,7 @@ PREFIX = '[control] '
 IDS = dict(zip('info scan scanlist scanstop pair connect disconnect settings uart debug game earpause stem gamelevel eldrate usbvol phvol connmode slot savedconnect saveddelete phonepair phonedisc phoneconnect relayaac uac1 rate44 bootconn pausedc swvol btnmode ldacq lhdcrate reboot telemetry savedlist'.split(), range(128,164)))
 IDS['eldstatus']=164
 IDS['profile']=165
+IDS['stereorecovery']=166
 IDS.update(noise=13, pvol=38, ca=40, aa=46, jitter=11)
 QUERIES = {'eldstatus':'eldstatus', 'status':'status', 'info':'info', 'settings':'settings', 'scanlist':'scanlist', 'savedlist':'savedlist'}
 

@@ -160,7 +160,11 @@ int main(int argc,char **argv){
  assert(aap_control_diagnostics().mic_stops==1);
  tick(799);playback_untouched();tick(1);
  assert(get(SUSPENDS)==1 && !get(BUILDS) && !aap_control_diagnostics().stereo_pending);
- finish_recovery();tick(5000);
+ finish_recovery();
+ // Deliver outstanding jitter/control grants just as the controller does.
+ // Withholding CAN_SEND_NOW for 3 s would intentionally expire the channel.
+ send_now();tick(100);send_now();tick(400);send_now();tick(100);send_now();tick(5000);
+ assert(aap_channel_open());
  assert(get(SUSPENDS)==1 && get(BUILDS)==1 && aap_control_diagnostics().stereo_requests==1);
  assert(!capture && !aap_control_diagnostics().mic_started);
 
