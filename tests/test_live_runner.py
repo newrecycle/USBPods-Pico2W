@@ -152,6 +152,16 @@ class Contracts(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError,'Firmware failed while settling'):
             live.connection_preflight(Link(),FakeRecorder(),seconds=1)
 
+    def test_preflight_cannot_pass_after_a_target_change_or_with_missing_counters(self):
+        class Link:
+            state=dict(connected=1,confirmed=1,streaming=1,codec=4,peer='other',tx_packets=1)
+            def request(self,cmd):
+                return self.state if cmd=='status' else {'transition':'ready'}
+        with self.assertRaisesRegex(RuntimeError,'headset changed'):
+            live.connection_preflight(Link(),FakeRecorder(),target_mac='intended')
+        with self.assertRaisesRegex(RuntimeError,'send_failures'):
+            live.connection_preflight(Link(),FakeRecorder())
+
     def test_control_no_echo_is_unverified_and_stale_value_is_not_readback(self):
         class Link:
             def __init__(self,fresh=False):self.fresh=fresh
@@ -222,11 +232,13 @@ class Contracts(unittest.TestCase):
 
     def test_telemetry_requires_all_current_replies(self):
         ack={'kind':'ack','id':live.IDS['telemetry'],'queued':1,'value':0}
-        rec=FakeRecorder();port=FakePort(rec,[{'kind':k} for k in ('micstats','usbcapture','hidstats')]+[ack])
+        kinds=('aacpsession','micstats','micunderrun','usbcapture','hidstats')
+        rec=FakeRecorder();port=FakePort(rec,[{'kind':k} for k in kinds]+[ack])
         self.assertEqual(live.Link(port,rec).request('telemetry'),ack)
-        port.response=[ack,{'kind':'micstats'},{'kind':'hidstats'}]
-        with self.assertRaises(TimeoutError):live.Link(port,rec).request('telemetry',timeout=.01)
-        port.response=[ack]+[{'kind':k} for k in ('hidstats','usbcapture','micstats')]
+        for missing in kinds:
+            port.response=[ack]+[{'kind':k} for k in kinds if k!=missing]
+            with self.assertRaises(TimeoutError):live.Link(port,rec).request('telemetry',timeout=.01)
+        port.response=[ack]+[{'kind':k} for k in reversed(kinds)]
         self.assertEqual(live.Link(port,rec).request('telemetry'),ack)
 
     def test_cleanup_only_restores_changed_settings(self):
@@ -234,6 +246,8 @@ class Contracts(unittest.TestCase):
         self.assertEqual(live.restoration_commands(original,original),[])
         self.assertEqual(live.restoration_commands(original,{**original,'eldrate':1,'usbset':161}),[('profile',(3,0,2))])
         self.assertEqual(live.restoration_commands(original,{}),[])
+        for mode in (2,3):
+            self.assertEqual(live.restoration_commands(dict(original,connmode=mode),dict(original,connmode=1)),[('connmode',mode)])
 
     def test_failure_still_bundles_results(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -292,6 +306,9 @@ class Contracts(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);(root/'test.uf2').write_bytes(b'fixture')
             d={'hardware_test_candidate':True,'sha':'a'*40,'firmware':'test.uf2','firmware_sha256':hashlib.sha256(b'fixture').hexdigest()}
+            with self.assertRaisesRegex(ValueError,'required runner'):live.verify_manifest(root,d)
+            for name in live.RUNNER_FILES:(root/name).write_bytes(b'runner')
+            d['runner_files']={name:hashlib.sha256(b'runner').hexdigest() for name in live.RUNNER_FILES}
             self.assertEqual(live.verify_manifest(root,d),root/'test.uf2')
             with self.assertRaisesRegex(ValueError,'on hold'):
                 live.verify_manifest(root,{**d,'validation_blockers':['unresolved transport']})
@@ -323,6 +340,8 @@ class Contracts(unittest.TestCase):
            'status':dict(send_failures=0,mic_restarts=0,mic_retry_count=0,mic_watchdog_failures=0,streaming=1,codec=4,tx_packets=1),'eldstatus':dict(transition='ready')}
         b={**a,'status':dict(send_failures=0,mic_restarts=0,mic_retry_count=0,mic_watchdog_failures=0,streaming=1,codec=4,tx_packets=2),'micstats':dict(errors=0,au_drop=0,pcm_drop=0,generation=2,capture=1,decoded=10,clock_windows=3,measured_rate=64000,coding_rate=48000,pcm_rate=64000),
            'usbcapture':dict(missing_samples=0,short_writes=0,running=1,pcm_samples=650)}
+        for state in (a,b):
+            state['status'].update(capture=1,mic_started=1,mic_audio_seen=1)
         self.assertEqual(live_audio.health(a,b),[])
         self.assertIn('No playback media packets progressed',live_audio.health(a,{**b,'status':a['status']}))
         for section,keys in (('micstats',('generation','decoded','errors','au_drop','pcm_drop')),

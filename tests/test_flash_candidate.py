@@ -18,8 +18,12 @@ class FlashTests(unittest.TestCase):
     def exercise(self,mode='running',failure=None):
         with tempfile.TemporaryDirectory(prefix='usbpods flash ') as temp:
             root=Path(temp);uf2=root/'candidate.uf2';uf2.write_bytes(b'fixture')
+            files={}
+            for name in ('live_test.py','live_audio.py','flash_candidate.py','Run-Test.ps1','live-requirements.txt'):
+                (root/name).write_bytes(b'runner')
+                files[name]=hashlib.sha256(b'runner').hexdigest()
             manifest=dict(hardware_test_candidate=True,sha='b'*40,board='pico2_w',firmware=uf2.name,variant='fixture:rpi0065',mic_decode=True,
-                          firmware_sha256=hashlib.sha256(uf2.read_bytes()).hexdigest())
+                          firmware_sha256=hashlib.sha256(uf2.read_bytes()).hexdigest(),runner_files=files)
             (root/'candidate.json').write_text(json.dumps(manifest))
             if failure=='hash':uf2.write_bytes(b'changed')
             state={'mode':mode,'loaded':False};calls=[]

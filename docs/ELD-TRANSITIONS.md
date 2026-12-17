@@ -41,6 +41,20 @@ is unchanged. Manual/self-heal actions use the forced API. Ordinary microphone
 START/STOP and its bounded silence retries do not call it. The captured repeated-profile failure is replayed in the
 production adapter fixture.
 
+For a confirmed AACP session, `:stereorecovery 1` opts into one delayed use of
+the same forced recovery after a successful final microphone STOP. A framed
+microphone packet must have arrived first. USB must remain mounted, awake and
+closed, and the selected ELD stream must still be stable. The foreground poll
+waits 800 ms. Capture reopening, disabling the option, another rebuild, or a
+session change cancels the request. No microphone linger is used. The option
+resets on AACP disconnect. Check `mic_stops`, `stereo_pending` and
+`stereo_requests` in `:status` alongside `rebuilds` and readiness in `:eldstatus`.
+
+The [November 7 observation](evidence/local-windows-20261107-live.json) records
+manual recovery with capture closed. [LibrePods PR 888](https://github.com/librepods-org/librepods/pull/888)
+reports a similar symptom and motivates the delay. Whether this timing restores
+both ears on this Pico requires physical listening.
+
 Each managed phase has a three-second deadline. Coalesced requests do not move
 an existing phase's deadline. Signaling rejection/error, encoder failure or a
 managed timeout stops playback, cancels pending jitter, records the error and

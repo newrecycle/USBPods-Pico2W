@@ -17,6 +17,7 @@ void usb_hid_consumer(uint16_t usage){host_keys++;last_usage=usage;}
 bool a2dp_source_is_playing(void){return true;}
 void a2dp_source_on_aap_wake(void){}
 static unsigned rate_sequence,jitter_sequence,sequence,rate_calls;
+bool usb_capture_closed(void){return !aacp_mic_capture();}
 void a2dp_source_apply_eld_rate(void){rate_sequence=++sequence;rate_calls++;}
 void a2dp_source_recover_eld_stream(void){rate_sequence=++sequence;rate_calls++;}
 bool a2dp_source_stable_eld(uint32_t *rebuilds){*rebuilds=rate_calls;return true;}

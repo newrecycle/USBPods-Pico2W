@@ -21,6 +21,16 @@ This fork builds USB audio firmware for Raspberry Pi Pico 2 W. On Windows 11 it 
 
 The last physical single-core measurements covered simultaneous microphone and playback at 256 kbps, 192 kbps, and both game profiles in short intervals. Closing microphone capture can silence the left AirPod. **Uppercase K** on the dongle's CDC console restored left playback with capture still closed in the recorded test. Lowercase `k` changes the USB sample rate. Experimental dual-core decoding still has recorded USB underruns at 192 kbps. The public firmware uses the Lite source tree. [Physical evidence](docs/evidence/local-windows-20261107-live.json) · [Focused verification and operator guide](docs/LIVE-TEST.md)
 
+### Check stereo after microphone close
+
+For an already paired set, close Windows Sound and any apps using the mic. Run the following in the extracted folder.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-Test.ps1 -ReusePairing -MicCloseOnly -StereoRecovery
+```
+
+This opts into one delayed playback refresh per microphone close on this connection. Expect a brief playback gap. The refresh is off by default and still needs a listening check on hardware. Play a clip through your phone speaker for the first 20 seconds, then answer six left and right tone prompts. For ordinary use with the same option, replace `-MicCloseOnly` with `-PairOnly`.
+
 ## Upstream project background
 
 The feature descriptions and Lite/Full comparison below describe the upstream project. This fork's Windows artifact and measured behavior are described above.

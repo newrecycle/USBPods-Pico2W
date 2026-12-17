@@ -48,10 +48,11 @@ sys.exit(9 if (root/'fail-run').exists() else 0)
   if ($RunArgs[[Array]::IndexOf($RunArgs, '--target-name') + 1] -ne "Justin's AirPods Pro") { throw 'Target argument was split' }
   if ($RunArgs -notcontains '--session-only') { throw 'Session-only mode was not forwarded' }
   if ($RunArgs -notcontains '--reuse-pairing') { throw 'Saved-pairing reuse was not forwarded' }
-  & $Shell -NoProfile -ExecutionPolicy Bypass -File $Launcher -CdcPort COM3 -TargetName 'fixture-one' -MicCloseOnly -ReusePairing *> (Join-Path $TempRoot 'launcher.log')
+  & $Shell -NoProfile -ExecutionPolicy Bypass -File $Launcher -CdcPort COM3 -TargetName 'fixture-one' -MicCloseOnly -ReusePairing -StereoRecovery *> (Join-Path $TempRoot 'launcher.log')
   if ($LASTEXITCODE -ne 0) { throw 'Focused microphone-close launcher did not complete' }
   $FocusedArgs = Get-Content -Raw (Join-Path $TempRoot 'run-args.json') | ConvertFrom-Json
   if ($FocusedArgs -notcontains '--mic-close-only') { throw 'MicCloseOnly was not forwarded to live CLI' }
+  if ($FocusedArgs -notcontains '--stereo-recovery') { throw 'StereoRecovery was not forwarded to live CLI' }
   if ($FocusedArgs -contains '--session-only' -or $FocusedArgs -contains '--phone-relay') { throw 'Focused mode unexpectedly requested full session/relay flags' }
   New-Item (Join-Path $TempRoot 'fail-run') | Out-Null
   Run-Launcher 9
@@ -60,6 +61,8 @@ sys.exit(9 if (root/'fail-run').exists() else 0)
   Run-Launcher 1
   if (Test-Path (Join-Path $TempRoot 'run-args.json')) { throw 'Tests ran after flash failure' }
   Remove-Item (Join-Path $TempRoot 'flash-args.json')
+  & $Shell -NoProfile -ExecutionPolicy Bypass -File $Launcher -StereoRecovery *> (Join-Path $TempRoot 'launcher.log')
+  if ($LASTEXITCODE -eq 0 -or (Test-Path (Join-Path $TempRoot 'flash-args.json'))) { throw 'Invalid recovery mode reached the firmware flasher' }
   & $Shell -NoProfile -ExecutionPolicy Bypass -File $Launcher -CdcPort COM3 -TargetName 'fixture-one' -TargetMac 'AA:BB:CC:DD:EE:FF' *> (Join-Path $TempRoot 'launcher.log')
   if ($LASTEXITCODE -eq 0) { throw 'Conflicting target identities unexpectedly accepted' }
   if (Test-Path (Join-Path $TempRoot 'flash-args.json')) { throw 'Invalid target selection reached the firmware flasher' }

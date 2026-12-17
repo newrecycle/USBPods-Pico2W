@@ -12,6 +12,7 @@ extern void a2dp_source_apply_eld_rate(void);
 extern void a2dp_source_recover_eld_stream(void);
 extern void a2dp_source_queue_jitter(uint8_t);
 #include "../tinyusb/uac.h"
+#include "../tinyusb/usb_capture_lifecycle.h"
 #include "pico/cyw43_arch.h"
 #include "pico/async_context.h"
 #include "btstack_aap.h"
@@ -57,7 +58,8 @@ static void stereo_note_command(int command, uint32_t now) {
         /* A watchdog STOP while the host still wants the mic is followed
            by START or a held fault. Neither is a host capture close. */
         if (stereo.enabled && stereo.had_audio && !mic_watch.enabled &&
-            !aacp_mic_capture() && a2dp_source_stable_eld(&stereo.rebuilds)) {
+            usb_capture_closed() && !aacp_mic_capture() &&
+            a2dp_source_stable_eld(&stereo.rebuilds)) {
             stereo.generation = mic_watch.generation;
             stereo.due = now + 800u;
             stereo.pending = true;
@@ -68,7 +70,8 @@ static void stereo_note_command(int command, uint32_t now) {
 
 static void stereo_poll(uint32_t now) {
     if (!stereo.pending) return;
-    if (aacp_mic_capture() || aacp_mic_generation() != stereo.generation) {
+    if (!usb_capture_closed() || aacp_mic_capture() ||
+        aacp_mic_generation() != stereo.generation) {
         stereo.pending = false;
         return;
     }

@@ -18,6 +18,8 @@ void usb_capture_resume(void);
 void usb_capture_set_alt(bool open);
 void usb_capture_close(void);
 bool usb_capture_running(void);
+/* A host close is distinct from suspending or unplugging the device. */
+bool usb_capture_closed(void);
 void usb_capture_note_tx(uint32_t expected_samples,uint32_t pcm_samples, uint32_t written_bytes);
 usb_capture_snapshot_t usb_capture_snapshot(void);
 #endif

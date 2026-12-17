@@ -8,6 +8,7 @@ param(
   [switch]$SessionOnly,
   [switch]$MicCloseOnly,
   [switch]$PairOnly,
+  [switch]$StereoRecovery,
   [switch]$ReusePairing
 )
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,7 @@ if ($TargetName -and $TargetMac) { throw 'TargetName and TargetMac are mutually 
 if ($SessionOnly -and $PhoneRelay) { throw 'SessionOnly cannot include PhoneRelay' }
 if ($MicCloseOnly -and ($SessionOnly -or $PhoneRelay)) { throw 'MicCloseOnly is an interactive mic-close check; cannot combine with SessionOnly or PhoneRelay' }
 if ($PairOnly -and ($SessionOnly -or $MicCloseOnly -or $PhoneRelay)) { throw 'PairOnly cannot include an audio test mode' }
+if ($StereoRecovery -and !($PairOnly -or $MicCloseOnly)) { throw 'Use StereoRecovery with PairOnly or MicCloseOnly for one headset connection' }
 if (!(Get-Command picotool -ErrorAction SilentlyContinue)) { throw 'picotool must be in PATH' }
 $Python = Join-Path $Root '.venv\Scripts\python.exe'
 if (!(Test-Path $Python)) {
@@ -46,6 +48,7 @@ if ($PhoneRelay) { $RunArgs += '--phone-relay' }
 if ($SessionOnly) { $RunArgs += '--session-only' }
 if ($MicCloseOnly) { $RunArgs += '--mic-close-only' }
 if ($PairOnly) { $RunArgs += '--pair-only' }
+if ($StereoRecovery) { $RunArgs += '--stereo-recovery' }
 if ($ReusePairing) { $RunArgs += '--reuse-pairing' }
 if ($CdcPort) { $RunArgs += @('--cdc', $CdcPort) }
 & $Python @RunArgs

@@ -25,6 +25,7 @@ void usb_capture_close(void) {
  usb_capture_set_alt(false);
 }
 bool usb_capture_running(void) { return wanted(atomic_load(&state)); }
+bool usb_capture_closed(void) { return atomic_load(&state)==MOUNT; }
 void usb_capture_note_tx(uint32_t want,uint32_t got, uint32_t written) {
  if(want<63 || want>65){atomic_fetch_add(&short_writes,1);return;}
  if(got>want) got=want;

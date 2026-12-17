@@ -169,7 +169,7 @@ int main(int argc,char **argv){
  assert(!capture && !aap_control_diagnostics().mic_started);
 
  // No capture linger, no delayed kick across a reopen, disable or teardown.
- for(unsigned cancel=0;cancel<4;cancel++) {
+ for(unsigned cancel=0;cancel<6;cancel++) {
    setup();assert(!aap_control_diagnostics().stereo_recovery);
    assert(aacp_mic_set_stereo_recovery(true));start_mic();audio();usb_alt(false);send_now();
    assert(aap_control_diagnostics().stereo_pending);tick(400);
@@ -177,7 +177,16 @@ int main(int argc,char **argv){
    if(cancel==1){usb_alt(true);usb_alt(false);}
    if(cancel==2)assert(aacp_mic_set_stereo_recovery(false));
    if(cancel==3){aap_disconnect();assert(!aacp_mic_set_stereo_recovery(true));}
+   if(cancel==4)usb_capture_suspend();
+   if(cancel==5)usb_capture_unmount();
    tick(500);assert(!aap_control_diagnostics().stereo_pending);playback_untouched();
+ }
+ // USB suspend and removal send STOP too, but neither is an alt-zero close.
+ for(unsigned suspend=0;suspend<2;suspend++){
+   setup();assert(aacp_mic_set_stereo_recovery(true));start_mic();audio();
+   if(suspend)usb_capture_suspend();else usb_capture_unmount();
+   send_now();assert(last_len==12 && !aap_control_diagnostics().stereo_pending);
+   tick(900);playback_untouched();
  }
  // Ignored STARTs and watchdog retries must never arm the playback owner.
  setup();assert(aacp_mic_set_stereo_recovery(true));start_mic();usb_alt(false);send_now();

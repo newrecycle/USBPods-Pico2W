@@ -181,9 +181,12 @@ def health(before, after, profile=None):
             errors.append(f'Applied ELD profile mismatch at {label} of steady interval')
         if s.get('mic_watchdog_failed'):errors.append('Microphone received-audio watchdog exhausted its retry budget')
         if s.get('mic_recovery_pending'):errors.append('Microphone recovery was active during steady playback')
-        if s.get('capture') and s.get('mic_started') == 0:
+        if (s.get('capture')!=1 or item.get('micstats',{}).get('capture')!=1
+                or item.get('usbcapture',{}).get('running')!=1):
+            errors.append('USB capture was not active at '+label+' of steady interval')
+        if s.get('mic_started')!=1:
             errors.append('Microphone START was not submitted while capture was active')
-        if s.get('capture') and s.get('mic_audio_seen') == 0:
+        if s.get('mic_audio_seen')!=1:
             errors.append('Microphone framed audio was not observed')
         if not s.get('streaming') or s.get('codec')!=4 or e.get('transition')!='ready':
             errors.append('Playback was not in a ready AAC-ELD stream')
@@ -202,7 +205,6 @@ def health(before, after, profile=None):
         if item.get('coding_rate')!=48000 or item.get('pcm_rate')!=64000:
             errors.append('Unexpected microphone coding/PCM clock contract')
     if a.get('generation')!=b.get('generation'):errors.append('Microphone generation changed during steady playback')
-    if not b.get('capture') or not v.get('running'):errors.append('USB capture stopped')
     if not delta(a,b,'decoded'):errors.append('No microphone frames decoded')
     if not delta(u,v,'pcm_samples'):errors.append('No decoded PCM reached USB')
     for key in ('errors','au_drop','pcm_drop'):
@@ -241,30 +243,89 @@ def preserve_audio_failure(root,link,recorder,error,before_cleanup=True):
     state['observed']=recorder.control_snapshot()
     path.write_text(json.dumps(state,indent=2))
 
-def capture_close_state(link,external_before,seconds=3):
-    """Observe final firmware capture separately from initial host ownership.
-
-    Prior activity does not prove that this runner exclusively owned the input.
-    But it also must not conceal a subsequently confirmed final closure.
-    """
-    last=link.request('status')
+def capture_close_state(link,external_before,seconds=5):
+    """Wait for both USB close and the submitted AACP STOP on a live link."""
     end=time.monotonic()+seconds
-    while last.get('capture') and time.monotonic()<end:
-        time.sleep(.25);last=link.request('status')
+    pending=('mic_started','mic_recovery_pending','stereo_pending')
+    while True:
+        last=link.request('status')
+        lost=(last.get('connected')==0 or last.get('confirmed')==0 or last.get('fault_hold'))
+        if lost or time.monotonic()>=end or not (last.get('capture') or any(last.get(k) for k in pending)):
+            break
+        time.sleep(.25)
     closed=last.get('capture') == 0
     detail={'state':last,'capture_active_before_runner':bool(external_before),
             'firmware_capture_closed':closed,'runner_exclusive_ownership_verified':False}
-    if 'capture' not in last:
+    if lost:
+        detail['reason']='Headset connection or AACP session lost during microphone close'
+        return 'FAIL',detail
+    if last.get('capture') not in (0,1):
         detail['reason']='No firmware capture-close telemetry was available'
         return 'UNVERIFIED',detail
     if closed:
-        detail['reason']='Firmware confirms final closure; host-client exclusivity was not established'
+        if any(last.get(k) not in (0,1) for k in (*pending,'connected','confirmed')):
+            detail['reason']='Incomplete AACP STOP or playback recovery telemetry'
+            return 'UNVERIFIED',detail
+        if any(last[k] for k in pending):
+            detail['reason']='USB closed but microphone STOP or stereo recovery remained pending'
+            return 'FAIL',detail
+        detail['reason']='USB capture closed and firmware reports microphone stopped on a live AACP connection'
         return 'PASS',detail
     if external_before:
         detail['reason']='Capture still active; another host client was already using it before this runner'
         return 'SKIP',detail
     detail['reason']='Runner input handle closed, but firmware capture is still active'
     return 'UNVERIFIED',detail
+
+def close_transition_errors(before,after,recovery_required,mac):
+    """Require one final STOP and attribute any refresh to this close."""
+    start,end=before['status'],after['status']
+    enabled=start.get('stereo_recovery')
+    if enabled not in (0,1) or end.get('stereo_recovery')!=enabled or (recovery_required and not enabled):
+        return ['Stereo recovery selection was absent or changed across microphone close']
+    errors=[]
+    for state in (start,end):
+        if (state.get('connected')!=1 or state.get('confirmed')!=1 or state.get('fault_hold')
+                or state.get('peer','').upper()!=mac.upper() or state.get('codec')!=4
+                or state.get('streaming')!=1):
+            errors.append('Selected AirPods were not streaming AAC-ELD throughout the close check')
+            break
+    if (start.get('mic_started')!=1 or start.get('mic_audio_seen')!=1 or start.get('capture')!=1
+            or before['micstats'].get('capture')!=1 or before['usbcapture'].get('running')!=1):
+        errors.append('No active microphone audio immediately before close')
+    if (any(end.get(k)!=0 for k in ('capture','mic_started','mic_recovery_pending','stereo_pending'))
+            or after['micstats'].get('capture')!=0 or after['usbcapture'].get('running')!=0):
+        errors.append('Microphone did not stay closed while playback settled')
+    for section,key,expected in (('status','mic_stops',1),('status','stereo_requests',enabled),
+                                 ('eldstatus','rebuilds',enabled)):
+        a,b=before[section],after[section]
+        if not all(type(s.get(key)) is int and 0<=s[key]<=0xffffffff for s in (a,b)):
+            errors.append('Missing or invalid transition counter '+key)
+        elif delta(a,b,key)!=expected:
+            errors.append(f'Expected {expected} new {key} across microphone close, observed {delta(a,b,key)}')
+    return errors
+
+def channel_window_errors(before,after,profile,mac,active):
+    """Reject listening evidence spanning a routing, stream or capture change."""
+    errors=[]
+    for state in (before,after):
+        status=state['status']
+        if (status.get('peer','').upper()!=mac.upper() or not status.get('connected')
+                or not status.get('confirmed') or not status.get('streaming')
+                or status.get('codec')!=4 or not profile_matches(state['eldstatus'],profile)):
+            errors.append('Selected AirPods left the ready playback profile')
+        if (status.get('capture')!=active or status.get('mic_started')!=active
+                or status.get('mic_recovery_pending')!=0 or status.get('stereo_pending')!=0
+                or state.get('usbcapture',{}).get('running')!=active):
+            errors.append('Microphone state changed during the listening check')
+    for section,key in (('micstats','generation'),('eldstatus','rebuilds'),
+                        ('status','tx_packets'),('status','send_failures')):
+        a,b=before.get(section,{}),after.get(section,{})
+        if not all(type(s.get(key)) is int and 0<=s[key]<=0xffffffff for s in (a,b)):
+            errors.append('Missing or invalid listening counter '+key)
+        elif bool(delta(a,b,key)) != (key=='tx_packets'):
+            errors.append('Unexpected listening counter change or stall for '+key)
+    return errors
 
 class AudioSession:
     """Callbacks only copy/queue samples. A worker owns WAV files and metrics."""
@@ -444,40 +505,61 @@ def run_matrix(args,root,link,recorder,select_audio,result,prompt,target_mac):
             return
         def channel_check(label):
             for side in ('left','right'):
-                audio.set_phase(label+'_'+side);dwell(2,label+'_'+side)
                 phase=label+'_'+side
+                audio.set_phase(phase)
+                begin=snapshot(link,recorder,phase+'_begin')
+                dwell(2,phase)
                 if not audio.output_callbacks.get(phase,0):
                     result(phase,'UNVERIFIED','No host output callbacks observed; acoustic stimulus cannot be assumed')
                     continue
-                output_errors=audio.output_errors.get(phase,[])
-                if output_errors:
-                    preserve_audio_failure(root,link,recorder,RuntimeError('; '.join(output_errors)))
-                    result(phase,'FAIL',{'output_errors':list(output_errors)})
-                    continue
-                answer=prompt(f'{label}: tone is {side.upper()} only. Type yes if correct; otherwise no, silent, both, wrong-side, or a description:')
-                result(phase,observation_status(answer,'channel',side),answer)
+                active=int(label!='mic_closed')
+                def stimulus_errors():
+                    end=snapshot(link,recorder,phase+'_check')
+                    return channel_window_errors(begin,end,baseline,target_mac,active)+list(audio.output_errors.get(phase,[]))
+                errors=stimulus_errors()
+                answer=None
+                if not errors:
+                    answer=prompt(f'{label}: tone is {side.upper()} only. Type yes if correct; otherwise no, silent, both, wrong-side, or a description:')
+                    errors=stimulus_errors()
+                if errors:
+                    preserve_audio_failure(root,link,recorder,RuntimeError('; '.join(errors)))
+                    result(phase,'FAIL',{'errors':errors,'answer':answer})
+                else:
+                    result(phase,observation_status(answer,'channel',side),answer)
+        def close_and_verify(label):
+            before=snapshot(link,recorder,label+'_before_stop')
+            audio.set_phase(label);audio.set_capture(False)
+            closed,detail=capture_close_state(link,external_capture)
+            if closed=='PASS':
+                await_profile(link,baseline)
+                after=snapshot(link,recorder,label+'_after_stop')
+                errors=close_transition_errors(before,after,getattr(args,'stereo_recovery',False),target_mac)
+                detail.update(errors=errors,before=before,after=after)
+                if errors:
+                    closed='FAIL'
+                    detail['reason']=' / '.join(errors)
+            if closed=='FAIL':
+                preserve_audio_failure(root,link,recorder,RuntimeError(str(detail)))
+            return closed,detail
         channel_check('mic_active')
         prompt('Keep this firmware connected. Press Enter to check microphone close/reopen while script playback continues:')
-        audio.set_phase('mic_closing');audio.set_capture(False)
-        closed,detail=capture_close_state(link,external_capture)
+        closed,detail=close_and_verify('mic_closing')
         result('mic_close_endpoint',closed,detail)
         if closed=='PASS':
             dwell(3,'mic_closed_settle');await_profile(link,baseline);channel_check('mic_closed')
-        else:result('mic_closed_channels','SKIP','USB capture did not close exclusively under runner control')
+        else:result('mic_closed_channels','SKIP','Could not confirm a clean close with playback restored')
         audio.set_phase('mic_reopening');audio.set_capture(True)
         link.wait(lambda s:s.get('capture') and s.get('confirmed'),15);dwell(3,'mic_reopened_settle')
-        await_profile(link,baseline)
+        await_duplex_ready(link,recorder,baseline,'mic_reopened_ready')
         if closed=='PASS':channel_check('mic_reopened')
         audio.set_phase('mic_reopened_steady')
         before=snapshot(link,recorder,'mic_reopened_begin');faults=dwell(5,'mic_reopened_steady',baseline)
         after=snapshot(link,recorder,'mic_reopened_end');errors=health(before,after,baseline)+faults+audio.phase_errors('mic_reopened_steady')
         if errors:preserve_audio_failure(root,link,recorder,RuntimeError('; '.join(errors)))
-        result('mic_close_reopen_duplex','FAIL' if errors else 'PASS' if closed=='PASS' else 'UNVERIFIED',
+        result('mic_close_reopen_duplex','FAIL' if errors or closed=='FAIL' else 'PASS' if closed=='PASS' else 'UNVERIFIED',
                {'errors':errors,'closure':closed,'before':before,'after':after})
         if mic_close_only:
-            audio.set_phase('mic_close_acceptance_cleanup')
-            audio.set_capture(False)
-            final_closed,final_detail=capture_close_state(link,external_capture)
+            final_closed,final_detail=close_and_verify('mic_close_acceptance_cleanup')
             result('capture_close',final_closed,final_detail)
             result('reconnect_game_soak','SKIP','Focused mic-close acceptance: no three reconnects, game profiles, relay, or repeat ten-minute soak')
             return
