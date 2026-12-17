@@ -45,13 +45,18 @@ void profile_wire(unsigned rate,unsigned game,unsigned level,unsigned vbr,uint32
 
 def load_module(name,path):
     spec=importlib.util.spec_from_file_location(name,path)
-    module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+    module=importlib.util.module_from_spec(spec)
+    # The workflow uploads this same directory after testing. A normal
+    # import used to add two untracked Linux bytecode files to the Windows ZIP.
+    with mock.patch.object(sys,'dont_write_bytecode',True):
+        spec.loader.exec_module(module)
     return module
 
 
 def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceiling=256000):
     import numpy as np
     streams=[];ports=[];handles=[];commands=[]
+    reuse=case in ('stereo-recovery','pair-recovery')
     class Clock:
         now=0
         def monotonic(self):return self.now+REAL_TIME.monotonic()-wall_start
@@ -76,6 +81,7 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
                 gamelevel=1,eldrate=2,earpause=0,stem=0,debug=0,btnmode=1,ldacq=2,lhdcrate=2)
             if case=='automatic-mode':self.settings['connmode']=3
             if case in ('hidden-audio','hidden-pair'):self.settings['connmode']=2
+            if case=='pair-recovery':self.connected=True
             self.original=dict(self.settings);self.controls=dict(noise=2,pvol=1,ca=1,aa=50)
             self.sequences=[0]*5;self.opened_at=None
         def capture(self):
@@ -127,10 +133,13 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
             if name=='settings':return [dict(kind='settings',**self.settings)]
             if name=='status':return [self.status()]
             if name=='eldstatus':return [self.eld()]
-            if name=='savedlist':return [dict(kind='savedlist',items=[])]
+            if name=='savedlist':
+                items=[dict(index=3,mac=PEER,name='Simulated AirPods')] if reuse else []
+                return [dict(kind='savedlist',items=items)]
             if name=='scanlist':return [dict(kind='scanlist',items=[dict(index=0,mac=PEER,name='Simulated AirPods',rssi=-20)])]
             if name=='pair' and case=='pair-rejected':return [dict(kind='error',error='simulated pair rejection')]
-            if name in ('pair','connect'):
+            if name in ('pair','connect','savedconnect'):
+                if name=='savedconnect':assert c[1]==3
                 self.connected=True;self.failed=False;self.generation+=1
                 if name=='connect':
                     self.connect_calls+=1
@@ -217,6 +226,7 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
     if session_case:args+=['--session-only']
     focused=case in ('mic-close-only','stereo-recovery','missing-refresh','automatic-mode','hidden-audio')
     if focused:args+=['--mic-close-only']
+    if reuse:args+=['--reuse-pairing']
     if case in ('stereo-recovery','missing-refresh','pair-recovery'):args+=['--stereo-recovery']
     def answer(message):
         if 'Enter the index' in message:return '0'
@@ -237,6 +247,10 @@ def run_case(live,audio,manifest_path,manifest,parser,profile,output,case,ceilin
         assert all('simulated USB device removed' in e for e in summary['collector_errors'])
     else:assert not summary['collector_errors'] and not summary.get('restore_errors')
     assert all(p.closed for p in ports) and all(h.closed for h in handles) and not streams
+    if reuse:
+        assert tests['saved_pairing_reuse']['status']=='PASS'
+        assert not any(c.startswith(('scan','pair ','disconnect','saveddelete ')) for c in commands)
+        assert commands.count('savedconnect 3')==int(case=='stereo-recovery')
     if case in ('hidden-pair','hidden-audio'):
         assert tests['cdc_replug']['status']=='PASS'
         assert [port.device for port in ports]==['COM_SIM','COM_NEW']
@@ -350,6 +364,12 @@ if __name__=='__main__':
             d=out/case;d.mkdir(exist_ok=False)
             result=run_case(live,audio,manifest_path,manifest,lib.parse_wire,lib.profile_wire,d,case,ceiling)
             results.append(result);print('PASS '+case,flush=True)
+        if options.candidate:
+            expected={'candidate.json',manifest['firmware'],*manifest['runner_files']}
+            actual={str(p.relative_to(candidate)) for p in candidate.rglob('*') if p.is_file()}
+            assert expected==actual,('unexpected candidate contents',expected^actual)
+            assert json.loads(manifest_path.read_text())==manifest
+            live.verify_manifest(candidate,manifest)
         report=dict(simulated=True,physical_acceptance=False,candidate_sha=manifest['sha'],results=results)
         (out/'summary.json').write_text(json.dumps(report,indent=2)+'\n')
         print(f'{len(results)} CLI end-to-end scenarios passed; {out/"summary.json"}')
