@@ -13,6 +13,7 @@ fixture=r'''
 static aacp_control_diagnostics aap_control_diagnostics_fixture(void) {
  return (aacp_control_diagnostics){.transmitted=0xffffffffu,.last_id=0x28,.last_value=2,.mic_started=true,
    .mic_audio_seen=true,.mic_retry_count=2,.mic_restarts=0xffffffffu,.mic_watchdog_failures=1,.mic_audio_age_ms=123,
+   .stereo_recovery=true,.stereo_pending=false,.mic_stops=4,.stereo_requests=2,
    .observed={1,2,3,4,0xffffffffu}};
 }
 #define aap_control_diagnostics aap_control_diagnostics_fixture
@@ -46,4 +47,5 @@ with tempfile.TemporaryDirectory() as temp:
  assert d['connected'] and d['capture'] and d['codec']==4 and d['mic_started'] and not d['mic_recovery_pending']
  assert d['mic_audio_seen'] and not d['mic_watchdog_failed'] and d['mic_retry_count']==2
  assert d['mic_restarts']==0xffffffff and d['mic_watchdog_failures']==1 and d['mic_audio_age_ms']==123
+ assert d['stereo_recovery']==1 and d['stereo_pending']==0 and d['stereo_requests']==2 and d['mic_stops']==4
  print('Production status serializer: wire submission and per-control freshness passed')

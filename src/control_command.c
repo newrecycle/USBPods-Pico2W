@@ -26,6 +26,7 @@ static bool parse(char *p,control_command *out) {
  static const struct { const char *name; uint8_t id; } cmds[]={
    {"pair",CONTROL_PAIR},{"uart",CONTROL_UART},{"debug",CONTROL_DEBUG},
    {"game",CONTROL_GAME},{"earpause",CONTROL_EARPAUSE},{"stem",CONTROL_STEM},
+   {"stereorecovery",CONTROL_STEREO_RECOVERY},
    {"gamelevel",CONTROL_GAMELEVEL},{"eldrate",CONTROL_ELDRATE},
    {"usbvol",CONTROL_USBVOL},{"phvol",CONTROL_PHVOL},{"connmode",CONTROL_CONNMODE},
    {"slot",CONTROL_SLOT},{"savedconnect",CONTROL_SAVEDCONNECT},{"saveddelete",CONTROL_SAVEDDELETE},
@@ -42,6 +43,7 @@ static bool parse(char *p,control_command *out) {
  }
  for(unsigned i=0;i<sizeof(cmds)/sizeof(cmds[0]);i++)if(!strcmp(p,cmds[i].name)) {
    out->id=cmds[i].id;out->value=(uint8_t)value;
+   if(out->id==CONTROL_STEREO_RECOVERY && value>1)return false;
    if(out->id==0x26 || out->id==0x28) {
      if(value>1)return false;
      out->value=value?1:2;

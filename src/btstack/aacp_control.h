@@ -28,6 +28,8 @@ typedef struct {
  uint32_t transmitted, observed[5],batches,framing_errors;
  int allow_off;
  bool mic_started,mic_recovery_pending,mic_audio_seen,mic_watchdog_failed;
+ bool stereo_recovery,stereo_pending;
+ uint32_t mic_stops,stereo_requests;
  uint8_t mic_retry_count;
  uint32_t mic_restarts,mic_watchdog_failures,mic_audio_age_ms;
  uint32_t media_suppressed,media_dropped;

@@ -19,6 +19,7 @@ void a2dp_source_on_aap_wake(void){}
 static unsigned rate_sequence,jitter_sequence,sequence,rate_calls;
 void a2dp_source_apply_eld_rate(void){rate_sequence=++sequence;rate_calls++;}
 void a2dp_source_recover_eld_stream(void){rate_sequence=++sequence;rate_calls++;}
+bool a2dp_source_stable_eld(uint32_t *rebuilds){*rebuilds=rate_calls;return true;}
 void a2dp_source_queue_jitter(uint8_t ms){assert(ms==60 || ms==90 || ms==150);jitter_sequence=++sequence;}
 static btstack_packet_handler_t callback;
 static uint32_t now,epochs;

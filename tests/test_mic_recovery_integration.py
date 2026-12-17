@@ -42,6 +42,7 @@ source += r'''
 void fixture_source_init(void){connected();assert(src_event_matches_headset(0x42));}
 uint32_t fixture_source_time(void){return now;}
 void fixture_source_advance(uint32_t ms){advance(ms);}
+void fixture_source_wrap(void){now=UINT32_MAX-400;}
 void fixture_source_suspend(void){src_stream_suspend_accepted();}
 void fixture_source_start(void){src_stream_start_accepted();}
 void fixture_source_work(void){a2dp_source_main_work();}
@@ -90,6 +91,7 @@ channel += r'''
 enum {PHASE,SUSPENDS,BUILDS,STARTS,PUMPS,STREAMING,DROPS,REQUESTED,BUILT,BITRATE,LOCKS};
 void fixture_source_init(void);
 void fixture_source_advance(uint32_t);
+void fixture_source_wrap(void);
 void fixture_source_suspend(void);
 void fixture_source_start(void);
 void fixture_source_work(void);
@@ -148,6 +150,46 @@ int main(int argc,char **argv){
  assert(!aap_control_diagnostics().mic_retry_count);playback_untouched();
  usb_alt(false);send_now();assert(last_len==12);tick(1000);playback_untouched();
  assert(!aap_control_diagnostics().mic_started && !capture);
+
+ // Explicit session opt-in. The successful STOP must follow real audio.
+ // Time starts on submission, not USB close. No radio work in the callback.
+ setup();assert(aacp_mic_set_stereo_recovery(true));start_mic();audio();
+ usb_alt(false);send_rc=1;send_now();tick(900);playback_untouched();
+ assert(!aap_control_diagnostics().mic_stops && !aap_control_diagnostics().stereo_pending);
+ send_rc=0;send_now();assert(last_len==12 && aap_control_diagnostics().stereo_pending);
+ assert(aap_control_diagnostics().mic_stops==1);
+ tick(799);playback_untouched();tick(1);
+ assert(get(SUSPENDS)==1 && !get(BUILDS) && !aap_control_diagnostics().stereo_pending);
+ finish_recovery();tick(5000);
+ assert(get(SUSPENDS)==1 && get(BUILDS)==1 && aap_control_diagnostics().stereo_requests==1);
+ assert(!capture && !aap_control_diagnostics().mic_started);
+
+ // No capture linger, no delayed kick across a reopen, disable or teardown.
+ for(unsigned cancel=0;cancel<4;cancel++) {
+   setup();assert(!aap_control_diagnostics().stereo_recovery);
+   assert(aacp_mic_set_stereo_recovery(true));start_mic();audio();usb_alt(false);send_now();
+   assert(aap_control_diagnostics().stereo_pending);tick(400);
+   if(cancel==0){usb_alt(true);send_now();audio();}
+   if(cancel==1){usb_alt(true);usb_alt(false);}
+   if(cancel==2)assert(aacp_mic_set_stereo_recovery(false));
+   if(cancel==3){aap_disconnect();assert(!aacp_mic_set_stereo_recovery(true));}
+   tick(500);assert(!aap_control_diagnostics().stereo_pending);playback_untouched();
+ }
+ // Ignored STARTs and watchdog retries must never arm the playback owner.
+ setup();assert(aacp_mic_set_stereo_recovery(true));start_mic();usb_alt(false);send_now();
+ tick(900);playback_untouched();start_mic();audio();tick(2000);send_now();
+ assert(last_len==12 && !aap_control_diagnostics().stereo_pending);
+ send_now();tick(900);playback_untouched();
+ // Manual and profile recoveries already completed during the delay.
+ for(unsigned manual=0;manual<2;manual++){
+   setup();assert(aacp_mic_set_stereo_recovery(true));start_mic();audio();usb_alt(false);send_now();
+   if(manual)fixture_source_force();else assert(aap_set_eld_profile(1,true,2));
+   finish_recovery();tick(1000);
+   assert(get(SUSPENDS)==1 && get(BUILDS)==1 && !aap_control_diagnostics().stereo_requests);
+ }
+ setup();assert(aacp_mic_set_stereo_recovery(true));start_mic();audio();
+ fixture_source_wrap();usb_alt(false);send_now();tick(799);playback_untouched();
+ tick(1);finish_recovery();assert(aap_control_diagnostics().stereo_requests==1);
 
  // An ignored first START is retried, without touching AVDTP.
  setup();start_mic();tick(1999);assert(!aap_control_diagnostics().mic_retry_count);
